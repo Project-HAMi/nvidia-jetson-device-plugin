@@ -1,98 +1,108 @@
-# 0.4 验收与实测证据
+# 0.4 Acceptance criteria and test results
 
-上级 [0 整体目标](0_goal.md)
+**English** | [简体中文](0_4_validation_cn.md)
 
-## 已完成的板上验证
+Parent [0 Goals and scope](0_goal.md)
 
-- 非特权 Docker 接入独立的旧版 MPS Server，验证每客户端配置和正确的客户端路由。
-- 无 NVML Hook 跨进程合计限额、并发预扣、CUDA 分配失败回滚和正常释放。覆盖原生 CUDA、MPS、Driver API、静态及动态 cudart。
-- `cudaMallocAsync`、显式池、VMM 和 Managed 的逻辑配额。池的默认自动回收、高阈值保留与 IPC 引用的计量缺口。
-- 从第 2 个进程开始合计检查、等到第 3 个进程的超额对照，以及完成 GPU 同步后被 SIGKILL 的节点侧回收。
-- 六轮多进程 MPS 校准，验证 Context、kernel 本地内存和显存池保留量的补记，以及按进程和 GPU 去重、Managed Memory 独立计量和 VMM IPC 重复计量的反例。 [计量与边界](0_3_2_memory-accounting.md#mps-校准与去重)
-- 五轮采样基准及双进程验证，覆盖逐次采样、10 ms 安全点采样、旧样本窗口和 kernel 完成后的事件刷新。 [采样实测](0_3_2_memory-accounting.md#采样开销与触发时机实测)
-- Kubernetes v1.28 同容器进程槽位回收。63 个未运行退出回调的短命 worker 填满剩余槽位，节点恢复后完成按需回收，随后 100 个正常退出 worker 全部成功，长驻进程的 8 MiB 余额保持一致。板上报告为 `/home/nvidia/shouren/k8s-e2e.WuU5Kv/p01.RPkIgg/report.md`。
-- Kubernetes v1.28 下单进程 ONNX Runtime CUDA 推理负载（20 条流式视频样本、10 ms 安全点采样窗口）与 `>= 1 GiB` 读回、隔离租约 `Unhealthy` 上报板上回归。`1023 MiB` 与 `256 MiB` 档位实测启动态 Hook 记账 `144.51 MiB`，推理期 `176.55 MiB` 加 MPS 校准 `48.49 MiB`（合计 `225.04 MiB`）；`128 MiB` 档位触发显存分配 OOM 拦截，`200 / 256 / 512 / 1023 / 1024 / 1536 / 2048 MiB` 均在 CUDA 后端正常运行（`200 MiB` 档位为 3 条样本推理验证，未与上述 `225.04 MiB` 样本混计）；相对无插件基线（`1023 MiB` 档位对照），单帧平均延迟 `57.57 ms -> 59.35 ms`（+3.09%），端到端吞吐（30.09 FPS）与识别结果一致；Manager 重启隔离 1024 MiB 租约后节点 `allocatable` 自动由 `4096` 降至 `3072`，新 1024 MiB Pod 避开隔离 ID 正常启动，清理后恢复 `4096`。
+## Completed on-device tests
 
-## 首版应用级 CUDA 显存配额验收
+- Connected unprivileged Docker containers to dedicated legacy MPS servers and verified per-client settings and correct client routing.
+- Tested aggregate limits across processes, concurrent reservations, rollback after CUDA allocation failure and normal frees with the NVML-free Hook. Coverage included native CUDA, MPS, the Driver API and both statically and dynamically linked cudart.
+- Tested logical quotas for `cudaMallocAsync`, explicit pools, VMM and managed memory. Examined automatic reclamation at the default pool threshold, retention at high thresholds and gaps in IPC reference accounting.
+- Tested aggregate checks starting with the second process, a control that exceeded the quota when checks waited for the third process, and node-side reclamation after SIGKILL following GPU synchronization.
+- Ran six rounds of multiprocess MPS calibration. Verified adjustments for contexts, kernel local memory and pool retention, deduplication by process and GPU, separate managed memory accounting and a VMM IPC counterexample that double-counted memory. See [accounting and its limits](0_3_2_memory-accounting.md#mps-calibration-and-deduplication).
+- Ran five sampling benchmark rounds and a two-process test covering sampling on every call, 10 ms safe-point sampling, the stale-sample window and event-triggered refresh after kernel completion. See [sampling results](0_3_2_memory-accounting.md#measured-sampling-overhead-and-timing).
+- Tested process slot reclamation within one container on Kubernetes v1.28. A total of 63 short-lived workers that skipped the exit callback filled the remaining slots. On-demand reclamation succeeded after node recovery. All 100 subsequent workers exited normally and the long-running process retained its 8 MiB balance. The on-device report is at `/home/nvidia/shouren/k8s-e2e.WuU5Kv/p01.RPkIgg/report.md`.
+- Ran on-device regression tests on Kubernetes v1.28 with a single-process ONNX Runtime CUDA inference workload (20 streaming video samples, 10 ms safe-point sampling window). Tests also covered limit readback at `>= 1 GiB` and `Unhealthy` reporting for quarantined leases.
+  - At `1023 MiB` and `256 MiB`, the Hook recorded `144.51 MiB` at startup. During inference, the Hook recorded `176.55 MiB` and MPS calibration added `48.49 MiB` for a total of `225.04 MiB`.
+  - At `128 MiB`, the allocation was rejected with OOM. The CUDA backend ran successfully at `200 / 256 / 512 / 1023 / 1024 / 1536 / 2048 MiB`. The `200 MiB` run used three inference samples and was evaluated separately from the `225.04 MiB` measurement.
+  - Compared with the baseline without the plugin, the `1023 MiB` run showed a +3.09% change in mean frame latency (`57.57 ms -> 59.35 ms`). End-to-end throughput (30.09 FPS) and recognition results were unchanged.
+  - A Manager restart quarantined a 1024 MiB lease and automatically reduced node `allocatable` from `4096` to `3072`. A new 1024 MiB Pod started successfully using IDs outside quarantine. Cleanup restored `4096`.
 
-在 Kubernetes v1.28 的受控镜像中验收 `spec.containers` 中的业务容器。`spec.initContainers` 单独申请显存资源的场景不纳入首版验收。核心判据是同一容器的多个 CUDA 进程共享配额。需要由 Hook 执行限额时，按同步计量和当时有效的 MPS 校准补记检查预计用量，超限返回 OOM。核对采样窗口和配额余额变化后的重试结果。[显存池复用受限](0_3_2_memory-accounting.md#显存池复用的已知限制)作为已知限制记录，修复不属于首版验收。
+## First-release acceptance criteria for application-level CUDA memory quotas
 
-1. 核对资源名覆盖、Capacity/Allocatable 和 `128` 与 `128Mi` 申请差异。确认空节点注册完成时 Server 数为 0，两个并发的有效容器子请求分别触发创建独立 MPS Server、Hook 配置和账本，且 Kubelet 将响应应用到正确容器。验证分配只依赖设备 ID，重试复用已确认的同一分配，失败按提交状态回滚。
-2. 对实际业务镜像核对 Hook 进入点、MPS attach、跨进程合计 OOM、释放后重试、MPS 失联时 Hook 检查，以及单客户端到两个客户端并发过渡。覆盖所需异步同步路径、池阈值、VMM 和 IPC 兼容性。
-3. 在容器重启、插件滚动更新、Kubelet 重新注册、Pod 删除与同名创建期间，核对租约、账本归属和旧路径不可复用。验证分配结束后关闭对应 Server，插件重启时保留已分配 Server 和账本。由节点管理进程核对运行时身份和回收条件，具体见[租约回收验收](#租约回收验收)。
-4. 验证配额缺失、创建挂载失败、长期未启动、进程死亡后仍有 GPU 或 IPC 引用和节点管理进程失联。核对有歧义的租约是否保持隔离。
-5. 在目标镜像压力下测量 Hook 的共享锁开销、CUDA 显存池保留量、Server 按需启动延迟和实际节点 DRAM 开销，再确定发布预算和实例保护阈值。
-6. 验证 MPS 校准使用实际生效额度，按进程和物理 GPU 去重，将已确认的额外开销纳入配额判断。多个 Context 不重复计量，过期快照无法覆盖同步预扣。核对 10 ms 安全点采样、关键事件刷新，以及接近配额时的待刷新处理。验证 VMM IPC 无法去重时标记校准不可用。 [MPS 校准规则](0_3_2_memory-accounting.md#mps-校准与去重)
-7. 验证单进程、MPS 确认有效、无 Managed Memory 且本次 API 限额覆盖已验证时，Hook 仅记账并由 MPS 限额。其他受支持路径执行 Hook 合计检查。
+Test workload containers in `spec.containers` using controlled images on Kubernetes v1.28. Separate GPU memory requests by `spec.initContainers` are outside first-release acceptance. The main criterion is that multiple CUDA processes in one container share a single quota. When the Hook enforces the quota, check projected usage using synchronous accounting and the MPS calibration adjustments valid at the time. Return OOM if it would exceed the quota. Verify the sampling window and retry behavior after the available balance changes. Record [limited memory pool reuse](0_3_2_memory-accounting.md#known-limitation-of-memory-pool-reuse) as a known limitation. A fix is outside first-release acceptance.
 
-## MPS 连接确认验收
+1. Check resource name overrides, Capacity/Allocatable and the difference between requests for `128` and `128Mi`. Verify that an empty node has zero servers after registration. Two concurrent valid container subrequests must each create a dedicated MPS server, Hook configuration and ledger. Verify that the kubelet applies each response to the right container. Allocation must depend only on device IDs, retries must reuse the same confirmed allocation and failures must roll back according to commit status.
+2. Use real workload images to verify Hook entry points, MPS attachment, aggregate OOM across processes, retry after free, Hook enforcement after losing MPS and the concurrent transition from one client to two. Cover the required asynchronous synchronization paths, pool thresholds, VMM and IPC compatibility.
+3. Check lease and ledger ownership and prevention of old path reuse across container restarts, rolling plugin updates, kubelet re-registration, Pod deletion and recreation under the same name. Verify that ending an allocation stops its server and restarting the plugin preserves allocated servers and ledgers. The Manager checks runtime identities and reclamation conditions. See [lease reclamation tests](#lease-reclamation-tests).
+4. Test missing quotas, mount creation failure, prolonged startup delays, GPU or IPC references surviving process death and loss of contact with the Manager. Verify that leases with ambiguous status remain quarantined.
+5. Under load from the target image, measure Hook shared lock overhead, CUDA memory pool retention, on-demand server startup latency and actual node DRAM overhead. Use the results to set release budgets and the instance safety limit.
+6. Verify that MPS calibration uses effective limits, deduplicates by process and physical GPU and accounts for verified overhead in quota decisions. Multiple contexts must not cause duplicate charges. Stale snapshots cannot override synchronous reservations. Check 10 ms safe-point sampling, key event refreshes and pending refreshes near the quota. Verify that calibration is marked unavailable if VMM IPC usage cannot be deduplicated. See [MPS calibration rules](0_3_2_memory-accounting.md#mps-calibration-and-deduplication).
+7. Verify that the Hook only accounts for usage and MPS enforces the quota when a single process has valid MPS confirmation, no managed memory and verified limit coverage for this API. The Hook must check aggregate usage on all other supported paths.
 
-- 模拟客户端列表、Server 归属和限额查询失败、超时或证据不全。验证撤销后下一笔已覆盖的超额申请在调用底层 CUDA 前返回 OOM，额度内申请仍可进入 CUDA。查询恢复后，重新确认当前身份和额度才可恢复仅记账。
-- 停止 Manager 刷新，覆盖 35 秒截止时间前、恰好到期和到期后。验证 Hook 心跳不会续期。在 Manager 重启、Server 或客户端 PID 复用、旧响应迟到或账本暂时无法撤销时，验证旧确认也不能超期生效。
-- 对同一有效确认分别测试已验证普通分配、MPS 覆盖未知的 API、Managed Memory 和多进程。检查过期或被撤销的校准补记不参与合计，重新确认也不会复活旧样本，已提交用量和在途预扣保持一致。另核对首笔 Managed 请求、分配失败回滚和最后一笔 Managed 归还后的模式恢复。验证客户端额度变为不可验证时，锁内只清除对应进程的补记。运行时能力缺失时执行 Hook 检查。 [限额切换规则](0_3_1_quota-switching.md)
+## MPS connection confirmation tests
 
-## 租约回收验收
+- Simulate failures, timeouts and incomplete evidence when querying the client list, server ownership and limits. After revocation, the next covered request over quota must return OOM before calling CUDA. Requests within quota can still reach CUDA. After queries recover, require fresh verification of the current identity and limit before resuming accounting-only mode.
+- Stop Manager refreshes and test immediately before, exactly at and after the 35-second deadline. Verify that Hook heartbeats never extend validity. Old confirmations must expire on time even after Manager restarts, server or client PID reuse, late responses or temporary failures to write revocations to the ledger.
+- With the same valid confirmation, test verified ordinary allocations, APIs with unknown MPS coverage, managed memory and multiple processes. Verify that revoked or expired adjustments leave the aggregate, reconfirmation cannot revive old samples and committed usage and in-flight reservations remain consistent. Also check the first managed request, rollback on failure and mode restoration after the final managed refund. When a client limit becomes unverifiable, clear only the affected process's adjustment under lock. Use Hook checks if runtime capabilities are missing. See [enforcement switching rules](0_3_1_quota-switching.md).
 
-- 验证两个 CUDA 进程首次登记即写心跳，此后各自每 60 秒刷新同一账本中的记录。一个进程停止刷新但容器或 MPS 客户端仍存活时，超时只触发核对，保留 Server 和文件。
-- 验证 Informer 只把本节点且 `spec.containers` 申请了配置资源名的 Pod 纳入观察。覆盖资源名覆盖、同名 Pod 重建、同一 Pod 的容器重启，以及插件重启后 Informer 重新同步。确认运行阶段用 Pod UID、容器实例和租约代次关联，分配阶段仍只用设备 ID。
-- 验证强制删除 Pod 后旧容器仍在运行时保留租约。覆盖 Pod 已结束但容器从未启动、从未写过心跳的情况，以及心跳尚未超时但节点已确认租约结束的情况。确认仅当旧容器不再使用、Kubelet 不会再用该代次启动容器且 MPS 客户端均已断开时，才关闭对应 Server 并清理 pipe、Hook 配置和账本。
-- 验证 `>= 1 GiB`（如 `1024 MiB`、`1536 MiB`、`2048 MiB`）配额在旧版 MPS 回显 `G` 单位时结合 `server.log` 精确字节通过准入，且覆盖 `server.log` 缺失、超长行、最新记录截断、溢出、字节不匹配与其他 PID 干扰均拒绝准入，补写完整记录后轮询重试成功且超时保留真实根因。
-- 验证隔离租约 `Unhealthy` 上报与恢复：覆盖 Manager 重启或 Server 失活、`draining` 租约（原 Pod 已结束但仍有 MPS 客户端）跨 `PreStart`/`Check`、API 报错与 Manager 重启均保持隔离且不提前发送 `quit`、`ListAndWatch` 同流失联与重连保留旧快照、插件冷启动 Manager 不可达时保守上报全 `Unhealthy`、`Allocate`/`PreStartContainer` 报错立即刷新、以及多租约下单个慢查询超时不误隔离其他正常租约。
+## Lease reclamation tests
 
-## 进程槽位回收验收
+- Verify that two CUDA processes write heartbeats at initial registration and independently refresh their entries in the same ledger every 60 seconds. If one stops refreshing while the container or MPS client remains alive, a timeout only triggers reconciliation. Keep the server and files.
+- Verify that the informer observes only Pods on this node whose `spec.containers` request the configured resource name. Cover resource name overrides, Pod recreation under the same name, container restarts within a Pod and informer resynchronization after plugin restart. Verify association by Pod UID, container instance and lease generation at runtime and by device IDs alone during allocation.
+- Verify lease retention after forced Pod deletion while the old container still runs. Cover a terminated Pod whose container never started or wrote a heartbeat, and a lease the node confirms has ended before heartbeat timeout. Stop the server and clean up the pipe, Hook configuration and ledger only when the old container has stopped using them, the kubelet will no longer start a container with the generation and all MPS clients have disconnected.
+- For quotas `>= 1 GiB` such as `1024 MiB`, `1536 MiB` and `2048 MiB`, verify admission against exact byte counts in `server.log` when legacy MPS reports `G` units. Verify rejection for missing `server.log`, overlong lines, a truncated latest entry, overflow, a byte count mismatch or interference from other PIDs. Polling must succeed after a complete record is written and preserve the actual root cause on timeout.
+- Verify `Unhealthy` reporting and recovery for quarantined leases. Cover Manager restarts and server loss. A `draining` lease whose Pod has ended with MPS clients still connected must remain quarantined across `PreStart`/`Check`, API errors and Manager restarts without an early `quit`. Verify retention of the previous snapshot during loss of contact within a `ListAndWatch` stream and on reconnection. At plugin cold start with the Manager unreachable, report all IDs as `Unhealthy`. Refresh immediately on `Allocate`/`PreStartContainer` errors. With multiple leases, a slow query timing out must not quarantine other healthy leases.
 
-- 在同一容器启动 100 个做普通显存申请、同步、释放并退出的短命 CUDA worker，让首批超过 64 次登记发生在同一个周期核对间隔内。覆盖 Manager 未观察到客户端连接的记录，并保留一个持续持有显存的进程，验证它的槽位和用量不受影响。
-- 分别验证正常退出通知、跳过回调的进程退出和槽位满时的按需核对。覆盖同 PID 不同启动时间、容器实例或账本改变、MPS 查询失败和进程证据不全。验证尚有预扣、未完成 GPU 操作、可能保留池内存或跨进程引用的槽位保持原状。
-- 模拟全部槽位仍活跃、节点暂时不可用，以及首次访问时账本锁持续被占用。核对登记等待共用一个截止时间、无可用槽位时返回 `CUDA_ERROR_NOT_INITIALIZED`，且没有调用底层分配。 [进程槽位核对与回收](0_2_1_server-lifecycle.md#进程槽位核对与回收)
+## Process slot reclamation tests
 
-- 单独覆盖进程目录仍存在但 `status`、`stat`、`cgroup` 或命名空间信息不完整，以及扫描中进程确实退出或 PID 被复用两种结果。确认成功前的在途池或 IPC 操作受保护，确定未建立引用的失败不会留下新的不可回收标记，且不会清除既有标记。模拟 IPC 底层成功后账本写入失败，再分别触发确定失败的 IPC 和池申请，确认它们都无法解除旧的回收保护。另验证登记权限由操作类别决定，并独立于等待预算。
-- 在 Jetson 上使用可独立观察开始和结束的 kernel，比较完成同步后退出、未完成时异常退出和 MPS 客户端列表的时间顺序。
+- In one container, start 100 short-lived CUDA workers that allocate ordinary memory, synchronize, free and exit. Schedule more than 64 initial registrations within one periodic reconciliation interval. Include records for which the Manager never observed a client connection. Keep one process holding memory throughout and verify that its slot and usage remain intact.
+- Test normal exit notifications, exits that skip the callback and on-demand reconciliation when slots are full. Cover the same PID with different start times, changes to the container instance or ledger, MPS query failures and incomplete process evidence. Preserve slots with outstanding reservations, unfinished GPU operations, potentially retained pool memory or cross-process references.
+- Simulate all slots active, temporary node unavailability and a continuously held ledger lock on initial access. Verify a single deadline across registration waits. If no slot is available, return `CUDA_ERROR_NOT_INITIALIZED` without calling the underlying allocator. See [process slot reconciliation and reclamation](0_2_1_server-lifecycle.md#process-slot-reconciliation-and-reclamation).
 
-## 异步释放与地址复用验收
+- Separately test an existing process directory with incomplete `status`, `stat`, `cgroup` or namespace information, and genuine process exit or PID reuse during a scan. Verify that in-flight pool and IPC operations are protected until success is confirmed. A failure known to have created no references must leave no new reclamation block and must preserve existing blocks. Simulate a ledger write failure after a successful underlying IPC call. Then trigger a definitively failed IPC request and a definitively failed pool request separately. Neither may remove the old protection. Also verify that the operation category determines registration eligibility independently of the wait budget.
+- On Jetson, use a kernel with independently observable start and completion markers. Compare the timing of exit after synchronization and abnormal exit before completion against changes in the MPS client list.
 
-- 固定模拟分配地址，分别覆盖两笔等长异步释放、两笔不等长异步释放、历史异步释放与当前同步释放混合、连续 100 次地址复用。逐步验证释放序号、已提交量、预扣和记录占用，重复同步后余额与占用保持在测试前基线。
-- 覆盖不同 stream、线程默认流、不同 Context，以及同步调用期间并发入队的释放。只归还当前同步覆盖的记录，保留仍活跃或尚未完成的分配及其他进程的额度。
-- 注入分配失败、同步及异步释放失败、同步失败。分别核对预扣回滚、活跃记录保持和 `PendingFree` 保留。零地址和无活跃记录的释放保留底层返回值及现有记录。
-- 在 Jetson Kubernetes Pod 中记录实际返回地址、申请大小、释放方式及每次同步前后的账本余额。只有捕获同地址复用才算覆盖该场景。池的 `used` 和 `reserved` 单独记录。 [计量规则](0_3_2_memory-accounting.md#异步释放与地址复用)
+## Asynchronous free and address reuse tests
 
-### 已有回归证据
+- Fix the simulated allocation address. Cover two asynchronous frees of equal sizes, two of unequal sizes, a historical asynchronous free mixed with a current synchronous free and 100 consecutive address reuses. Check free sequence numbers, committed usage, reservations and occupied records at every step. Repeated synchronization must leave the balance and occupancy at the pretest baseline.
+- Cover different streams, per-thread default streams, different contexts and frees enqueued concurrently during synchronization. Refund only records covered by the current synchronization. Preserve active or incomplete allocations and other processes' balances.
+- Inject allocation failure, synchronous and asynchronous free failures and synchronization failure. Check reservation rollback, preservation of active records and retention of `PendingFree` respectively. Frees of a null address or an address with no active record must preserve the underlying return value and existing records.
+- In a Kubernetes Pod on Jetson, record actual returned addresses, request sizes, free methods and ledger balances before and after each synchronization. Only a captured reuse of the same address counts as coverage. Record pool `used` and `reserved` separately. See [accounting rules](0_3_2_memory-accounting.md#asynchronous-frees-and-address-reuse).
 
-Jetson Kubernetes 回归在 8 轮中均观察到两笔 4 MiB 分配返回同一地址。各轮同步前账本为 8 MiB，同步后已提交量及池实际用量均归零。固定地址模拟的七组用例同时通过。板上报告为 `/home/nvidia/shouren/k8s-e2e.WuU5Kv/p03.AilAvy/report.md`。该结果不覆盖下列新增验收项。
+### Existing regression evidence
 
-### 账本归还与 Context 异常验收（待验证）
+All eight Jetson Kubernetes regression rounds observed two 4 MiB allocations returning the same address. Each round recorded 8 MiB in the ledger before synchronization. After synchronization, committed usage and actual pool usage both fell to zero. All seven groups of fixed-address simulations also passed. The on-device report is at `/home/nvidia/shouren/k8s-e2e.WuU5Kv/p03.AilAvy/report.md`. These results do not cover the new criteria below.
 
-- **同步释放后同址复用。** A 申请 64 B，底层同步释放成功，注入账本归还失败。验证返回 CUDA 成功，A 转为 `PendingRefund` 且仍计 64 B。仅让 A 的归还持续失败，允许 B 在同地址申请 96 B。异步释放 B 时只更新 B 的序号。同步后应只剩 A 的 64 B。恢复归还后重试，余额和记录占用恢复基线。
-- **异步释放完成后归还失败。** 匹配的同步成功后注入账本失败，验证记录保持 `PendingRefund`。分别通过下一次指针分配和后续成功同步触发重试。前者须在检查空槽和额度前归还，后者无需再次匹配原 stream。覆盖连续失败、并发重试和重复同步，核对每笔已提交量及 Managed 分项只归还一次，底层释放和同步调用次数不因重试增加。
-- **Context 身份未知。** Context A 申请 64 B 并异步释放，Context B 执行 Context 同步。分别模拟分配侧、同步侧和两侧的查询失败，覆盖入口缺失、错误返回和空结果。B 同步后 A 仍计 64 B。仅同步侧查询失败时，验证 A 首次同步无法确认完成，后续身份可验证的 A 同步可归还。原分配身份未知时，后续查询成功本身不能解除计量。 [完成证据](0_3_2_memory-accounting.md#异步释放的完成证据) · [归还重试](0_3_2_memory-accounting.md#账本归还与重试)
+### Ledger refund and context failure tests (pending verification)
 
-## 镜像与 Helm 部署验收
+- **Address reuse after a synchronous free.** A allocates 64 B. Inject a ledger refund failure after the underlying synchronous free succeeds. Verify CUDA success, A's transition to `PendingRefund` and a continuing 64 B charge. Keep only A's refund failing and allow B to allocate 96 B at the same address. Freeing B asynchronously must update only B's sequence number. After synchronization, only A's 64 B should remain. Restore refunds and retry. The balance and record occupancy must return to baseline.
+- **Refund failure after asynchronous completion.** Inject a ledger failure after a matching synchronization succeeds. Verify that the record remains `PendingRefund`. Trigger retries separately through the next pointer allocation and a subsequent successful synchronization. The allocation must refund before checking slots and quota. The synchronization need not match the original stream again. Cover repeated failures, concurrent retries and repeated synchronization. Refund each committed charge and managed memory amount only once. Retries must not add underlying free or synchronization calls.
+- **Unknown context identity.** Context A allocates 64 B and frees it asynchronously. Context B performs context synchronization. Simulate query failure on the allocation side, synchronization side and both sides, covering a missing entry point, an error and a null result. A must still be charged 64 B after B synchronizes. When only the synchronization query fails, A's first synchronization cannot establish completion. A later synchronization in a verifiable context A can refund the charge. If the original allocation identity is unknown, a successful later query alone cannot remove the charge. See [completion evidence](0_3_2_memory-accounting.md#evidence-that-an-asynchronous-free-has-completed) and [refund retries](0_3_2_memory-accounting.md#ledger-refunds-and-retries).
 
-**待实现、待验证。** 按[镜像构建与 Helm 部署](0_5_image-and-helm.md)从干净检出开始，记录源码版本、镜像摘要、Chart 版本、脱敏后的 values、节点环境及命令输出。已有直接运行二进制的测试不能替代以下交付验收。
+## Image and Helm deployment acceptance tests
 
-1. **构建与分发。** 在无本地 `bin/` 和 CUDA 开发环境的构建机上执行 `make image`。检查 Linux arm64 架构、入口和标签，确认未自动推送。显式推送后由目标节点拉取同一摘要，验证插件、Manager 和 Hook 安装入口均可执行，Hook 为可加载的 arm64 动态库。检查运行镜像不含宿主机凭据和构建产物缓存。
-   - 按[内网构建与代理](0_5_image-and-helm.md#内网构建与代理)使用空缓存、内网基础镜像和受限出口验证两个构建入口。检查代理日志与源站记录，确认指定请求经代理、`NO_PROXY` 目标直连、Go 模块仅从指定源下载。内网源缺失依赖时验证构建失败且未尝试公网回退。
-   - 覆盖大小写代理变量、Make 参数覆盖、Go 代理列表与私有模块匹配规则。用测试凭据检查构建日志、缓存、镜像历史、层和发布元数据无泄漏。检查运行镜像和 Chart 未继承构建代理配置。
-2. **模板与打包。** 使用包含必填值的样例执行 `helm lint`、`helm template` 和 `helm package`，对打包后的 Chart 再次渲染。检查恰好两个 DaemonSet，插件为 RollingUpdate、Manager 为 OnDelete。覆盖默认及显式标签，确认两个主容器与安装容器的镜像引用完全一致。检查参数、Downward API、节点选择、目录挂载、容器权限与 RBAC。分别删除必填值，传入零、负数、小数、带单位的容量、空节点组及相对路径，确认渲染失败并指出对应键。
-3. **节点选择与注册。** 在已准备的 Jetson 节点安装 Chart。节点不预装本项目的 Manager 和 Hook。仅匹配节点各有一个插件 Pod 和一个 Manager Pod，未标记节点不部署。验证两种启动顺序、Hook 首次安装、重复安装及安装失败阻止启动。用两个互斥节点组验证不同预算和 release 资源互不覆盖。空节点配置 4096 MiB 时，确认 `Capacity`、`Allocatable` 均为 4096，Manager 未预创建 MPS Server。
-4. **业务与故障。** 通过真实业务 Pod 申请 128 单位，核对独立租约、MPS 上限、Hook 注入、共享额度及释放回收。覆盖 Manager socket 不可用、权限不足和 socket 重建，核对分配失败可诊断、恢复后可重新分配，已有租约不被误删。
-5. **兼容升级。** 在多节点环境按[升级与回滚](0_5_image-and-helm.md#升级与回滚)操作。在尚未轮到维护的业务节点验证插件滚动时 Manager Pod UID、MPS 进程身份、设备 ID、租约及账本不变，持续运行的 CUDA 任务数据正确。确认无重复注册。
-6. **节点维护。** 记录节点下线、全部业务退出、分配结束、租约和 Server 归零的证据。逐节点替换 Manager，确认 Pod UID 改变，两个主容器及 initContainer 的实际镜像摘要一致，宿主机 Hook 与镜像内文件一致。重新上线后执行实际分配与释放。覆盖回滚、排空后改预算及资源重新上报。
-7. **异常重启。** 在隔离测试环境模拟 Manager 容器意外退出和 Pod 重建。验证无法确认的旧分配被隔离，未结束租约的账本不会被重置，不兼容的 Hook 不会覆盖旧文件。按[故障恢复规则](0_2_1_server-lifecycle.md#manager-维护与故障)处理后验证新业务可运行。
-8. **卸载。** 全部目标节点排空后卸载，检查两个 DaemonSet、对应 RBAC 和节点资源上报已撤销，其他 release 及保留的宿主机目录未受影响。
+**Image build and Helm deployment tests passed.** Commit `8634b05` introduced the shared Linux arm64 image, the two DaemonSets and the Manager init container that installs the CUDA Hook.
 
-## 后续物理显存硬隔离验收
+### Release checklist
 
-这个阶段单独验收驱动级容器硬上限。需要在真实容器 cgroup 上设置并读回上限，验证同一容器内多个进程的直接 CUDA 和 MPS 分配合计超限时都会被拒绝，并核对未经过 Hook 的分配、显存池保留量和共享 backing 的计量。Managed Memory 单独确认计量边界。 [NVIDIA cgroup 显存分区和限制](https://docs.nvidia.com/deploy/mps/latest/mpsv3-memory-partitioning.html)
+Record results separately for each scenario below, including multi-node upgrades, rollback and failure recovery. Start from a clean checkout and follow [image builds and Helm deployment](0_5_image-and-helm.md). Record the source revision, image digest, chart version, redacted values, node environment and command outputs. Tests that run binaries directly cannot substitute for deployment tests.
 
-## 板上报告
+1. **Build and distribution.** Run `make image` on a build host without a local `bin/` directory or CUDA development environment. Check the Linux arm64 architecture, entry point and tags. Verify that no automatic push occurs. After an explicit push, pull the same digest on a target node. Verify that the plugin, Manager and Hook installer entry points all run and the Hook is a loadable arm64 shared library. Check the runtime image for host credentials and build artifact caches.
+   - Follow [internal builds and proxies](0_5_image-and-helm.md#internal-builds-and-proxies) to test the build and push steps separately with empty caches, internal base images and restricted egress. Check proxy logs and origin records to confirm that designated requests go through the proxy, `NO_PROXY` destinations connect directly and Go modules come only from the specified sources. When an internal source lacks a dependency, verify build failure without an attempted public fallback.
+   - Cover uppercase and lowercase proxy variables, Make argument overrides, Go proxy lists and private module matching rules. Use test credentials to check build logs, caches, image history, layers and release metadata for leaks. Verify that the runtime image and chart do not inherit build proxy settings.
+2. **Templates and packaging.** Run `helm lint`, `helm template` and `helm package` with sample values containing all required keys, then render the packaged chart again. Verify exactly two DaemonSets, with RollingUpdate for the plugin and OnDelete for the Manager. Test default and explicit tags and check that both main containers and the installer use identical image references. Check arguments, the Downward API, node selection, directory mounts, container privileges and RBAC. Remove each required value in turn and try zero, negative, fractional and unit-suffixed capacities, an empty node group and relative paths. Rendering must fail and identify the relevant key.
+3. **Node selection and registration.** Install the chart on prepared Jetson nodes without this project's Manager or Hook preinstalled. Each matching node must run one plugin Pod and one Manager Pod. Unlabeled nodes must run neither. Verify both startup orders, initial and repeated Hook installation and startup prevention on installation failure. Use two disjoint node groups to verify that different budgets and release resources do not overwrite each other. On an empty node configured for 4096 MiB, confirm that `Capacity` and `Allocatable` both equal 4096 and the Manager has created no MPS server in advance.
+4. **Workloads and failures.** Request 128 units from a real workload Pod. Verify the dedicated lease, MPS limit, Hook injection, shared quota and reclamation after release. Test Manager socket unavailability, insufficient permissions and socket recreation. Allocation failures must be diagnosable, allocations must resume after recovery and existing leases must remain intact.
+5. **Compatible upgrades.** Follow [upgrades and rollbacks](0_5_image-and-helm.md#upgrades-and-rollbacks) in a multinode environment. On workload nodes still awaiting maintenance, verify that rolling plugin updates leave the Manager Pod UID, MPS process identities, device IDs, leases and ledgers unchanged. Check data correctness for continuously running CUDA tasks and verify that no duplicate registrations occur.
+6. **Node maintenance.** Record evidence that the node is offline, all workloads have exited, allocations have ended and lease and server counts have reached zero. Replace Managers one node at a time. Verify that the Pod UID changes, both main containers and the init container use the same actual image digest and the host Hook matches the file in the image. After bringing the node online, perform a real allocation and release. Cover rollback, budget changes after draining and renewed resource reporting.
+7. **Unexpected restarts.** Simulate an unexpected Manager container exit and Pod recreation in an isolated test environment. Verify quarantine of unverifiable old allocations, preservation of ledgers for outstanding leases and protection of existing files from incompatible Hook updates. Follow the [failure recovery rules](0_2_1_server-lifecycle.md#manager-maintenance-and-failures) and verify that new workloads can run.
+8. **Uninstallation.** Drain all target nodes and uninstall. Verify removal of both DaemonSets, their RBAC resources and node resource reporting. Other releases and retained host directories must remain unaffected.
 
-原始证据位于 Jetson 的 `/home/nvidia/shouren/mps-legacy-20261214-4j4EQn/`：
+## Future acceptance tests for hard physical memory isolation
 
-| 报告 | 内容 |
+This phase tests driver-level hard limits per container separately. Set and read back a limit on a real container cgroup. Verify that both direct CUDA and MPS reject allocations that exceed the aggregate limit across processes in one container. Check accounting for allocations that bypass the Hook, memory pool retention and shared backing. Determine the managed memory accounting boundary separately. See [NVIDIA cgroup memory partitioning and limits](https://docs.nvidia.com/deploy/mps/latest/mpsv3-memory-partitioning.html).
+
+## On-device reports
+
+The original evidence is under `/home/nvidia/shouren/mps-legacy-20261214-4j4EQn/` on the Jetson.
+
+| Report | Coverage |
 | --- | --- |
-| `deploy-env-IHyW6q/report.md`、`dual.IeHARk/report.md`、`dsm.5VpGMj/report.md` | Docker 非特权接入、同 GPU 双 Server 以及物理 SM 放置。 |
-| `mem-lifecycle-eFOQt4/report.md`、`agg.d1tTi0/report.md` | 旧版 MPS 限额生效时机及同一 Server 无法汇总两个进程的反例。 |
-| `hook.O7U2cW/report.md`、`hook2.64vcqn/report.md` | 无 NVML Hook、进程数切换、进程异常退出和高级 CUDA API。 |
-| `trim.WDZkft/report.md` | 默认释放阈值与高阈值下的显存池自动回收对照。 |
-| `cal.ZSA2pL/report.md` | 同一 MPS Server 的多进程额度校准、按进程和 GPU 去重、Managed Memory 分项与 VMM IPC 反例。 |
-| `periodic.60VQBq/report.md` | 逐次采样开销、周期安全点与事件刷新、同步预扣和旧样本窗口。 |
+| `deploy-env-IHyW6q/report.md`, `dual.IeHARk/report.md`, `dsm.5VpGMj/report.md` | Unprivileged Docker connections, two servers on one GPU and physical SM placement. |
+| `mem-lifecycle-eFOQt4/report.md`, `agg.d1tTi0/report.md` | When legacy MPS limits take effect and a counterexample showing that one server cannot aggregate usage across two processes. |
+| `hook.O7U2cW/report.md`, `hook2.64vcqn/report.md` | NVML-free Hook, changes in process count, abnormal process exits and advanced CUDA APIs. |
+| `trim.WDZkft/report.md` | Automatic pool reclamation at the default release threshold and at a high threshold. |
+| `cal.ZSA2pL/report.md` | Multiprocess quota calibration on one MPS server, deduplication by process and GPU, separate managed memory accounting and a VMM IPC counterexample. |
+| `periodic.60VQBq/report.md` | Per-call sampling overhead, periodic safe points, event-triggered refreshes, synchronous reservations and the stale-sample window. |

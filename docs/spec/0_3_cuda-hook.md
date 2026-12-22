@@ -1,30 +1,32 @@
 # 0.3 CUDA Hook
 
-上级 [0 整体目标](0_goal.md)
+**English** | [简体中文](0_3_cuda-hook_cn.md)
 
-## 业务容器内的 Hook
+Parent [0 Goals and scope](0_goal.md)
 
-拦截受支持的 CUDA Driver API 及动态入口查询，在共享账本中登记进程、预扣、回滚和归还。Hook 无 NVML 依赖，所有进程使用同一份容器账本。
+## Hook inside workload containers
 
-Manager Pod 的 initContainer 从与 Manager 相同的镜像安装 aarch64 Hook。安装位置和更新条件见[Hook 安装](0_5_image-and-helm.md#hook-安装)。业务镜像无需预装本项目的 Hook。
+The Hook intercepts supported CUDA Driver API calls and dynamic entry point lookups. It registers processes, reserves memory, rolls back failed requests and credits freed memory in a shared ledger. It has no NVML dependency. All processes in a container use the same ledger.
 
-Device Plugin 通过 `LD_PRELOAD` 注入 aarch64 Hook。从第一个进程的第一笔申请开始记账，同一容器中的进程共享一个租约账本。注入配置见 [0.1.2 容器分配](0_1_2_container-allocation.md)。
+An init container in the Manager Pod installs the aarch64 Hook from the same image as the Manager. See [Hook installation](0_5_image-and-helm.md#hook-installation) for the installation path and update conditions. Workload images do not need to include the project's Hook.
 
-## 共享账本心跳
+The Device Plugin injects the aarch64 Hook through `LD_PRELOAD`. Accounting starts with the first request from the first process. Processes in the same container share a lease ledger. See [0.1.2 Container allocation](0_1_2_container-allocation.md) for injection settings.
 
-每个 CUDA 进程首次向共享账本登记时立即写入心跳，随后由 Hook 的后台线程每 60 秒更新该进程的存活记录。同一容器的进程使用同一个账本，心跳按租约代次和进程身份分别记录，避免一个进程掩盖另一个进程的退出。使用单调时钟判断同次节点启动内的心跳年龄。
+## Shared ledger heartbeats
 
-心跳线程只更新存活记录，不调用 CUDA 接口。节点管理进程读取心跳，超时后按[租约核对与回收](0_2_1_server-lifecycle.md#租约核对与回收)核对。60 秒是写入周期，超时阈值需容纳正常调度延迟，在验收中确定。
+Each CUDA process writes a heartbeat immediately upon first registering in the shared ledger. A background Hook thread then updates that process's liveness record every 60 seconds. Processes in the same container share a ledger, with separate heartbeats keyed by lease generation and process identity so one process cannot mask another's exit. Use a monotonic clock to measure heartbeat age within the same node boot.
 
-## 进程退出与槽位压力通知
+The heartbeat thread only updates liveness records and never calls CUDA. The Manager reads heartbeats and follows [lease reconciliation and reclamation](0_2_1_server-lifecycle.md#lease-reconciliation-and-reclamation) on timeout. The write interval is 60 seconds. Determine the timeout threshold during acceptance testing, allowing for normal scheduling delays.
 
-首次登记成功后注册正常退出回调。回调对当前租约账本发出尽力通知，避免获取账本锁、调用 CUDA 或改写进程余额；被强杀及其他无法运行回调的退出由节点定期核对覆盖。
+## Process exit and slot pressure notifications
 
-从登记入口建立 2 秒单调时钟截止时间，进程内串行锁、首次访问共享账本和后续重试共用该预算。新进程发现没有可用槽位时，在账本锁外通知节点核对，截止时仍未完成登记则返回 `CUDA_ERROR_NOT_INITIALIZED`。已预扣的操作继续可靠地提交、回滚和归还，沿用阻塞式账本更新。任何情况下都要先成功登记再执行底层分配。回收判据见[进程槽位核对与回收](0_2_1_server-lifecycle.md#进程槽位核对与回收)。
+After the first successful registration, install a normal exit callback. The callback sends a best-effort notification through the current lease ledger without acquiring the ledger lock, calling CUDA or modifying the process balance. Periodic node reconciliation covers forced termination and other exits that bypass the callback.
 
-## 子文档
+Set a two-second deadline on a monotonic clock at entry to registration. The process-local serialization lock, initial ledger access and retries share this budget. If a new process finds no available slot, it notifies the Manager to reconcile outside the ledger lock. If registration is still incomplete at the deadline, return `CUDA_ERROR_NOT_INITIALIZED`. Operations with existing reservations continue using blocking ledger updates to ensure reliable commits, rollbacks and refunds. Registration must always succeed before the underlying allocation runs. See [process slot reconciliation and reclamation](0_2_1_server-lifecycle.md#process-slot-reconciliation-and-reclamation) for reclamation criteria.
 
-- [0.3.1 MPS 与 Hook 的限额切换](0_3_1_quota-switching.md)
-- [0.3.2 CUDA API 的计量与边界](0_3_2_memory-accounting.md)
+## Further reading
 
-进程异常退出的账本对账见 [0.2.1 Server 租约、生命周期与回收](0_2_1_server-lifecycle.md)。
+- [0.3.1 Switching between MPS and Hook enforcement](0_3_1_quota-switching.md)
+- [0.3.2 CUDA memory accounting and its limits](0_3_2_memory-accounting.md)
+
+For ledger reconciliation after abnormal process exit, see [0.2.1 Server leases, lifecycle and cleanup](0_2_1_server-lifecycle.md).

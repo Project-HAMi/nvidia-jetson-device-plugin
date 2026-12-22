@@ -1,61 +1,65 @@
-# 0.2.1 Server 租约、生命周期与回收
+# 0.2.1 Server leases, lifecycle and cleanup
 
-上级 [0.2 MPS Server](0_2_mps-server.md)
+**English** | [简体中文](0_2_1_server-lifecycle_cn.md)
 
-| 状态 | 规则 |
+Parent [0.2 MPS Server](0_2_mps-server.md)
+
+| State | Rule |
 | --- | --- |
-| 创建中、尚未提交 | 新分配触发创建。创建失败或确认分配未提交时关闭已启动的 daemon/server，并清理临时目录和账本。插件失联时保留提交状态有歧义的租约，待节点管理进程对账。 |
-| 已保留或已分配 | Manager 保留 Server、pipe、配额和账本。插件重启、滚动升级或暂时失联时，正在运行的 CUDA 客户端和账本继续可用。 |
-| 客户端退出 | 节点管理进程按[进程槽位核对与回收](#进程槽位核对与回收)核对。完成进程槽位回收后，同一容器可继续使用该租约。 |
-| 容器释放 | Device Plugin API 无释放回调。节点管理进程按[租约核对与回收](#租约核对与回收)确认原租约结束后执行清理。 |
-| 状态不明或 Server 故障 | 隔离租约，停止把它分给新容器，并通过 [Device Plugin 健康状态上报](0_1_device-plugin.md#注册与健康状态) 将其设备 ID 标记为 `Unhealthy`。守住原账本及代次，等待运行时对账或运维决策。MPS Server 自身崩溃、Manager 重启或节点重启后按独立场景验收。 |
+| Creation in progress, allocation uncommitted | A new allocation triggers creation. If creation fails or the allocation is known to be uncommitted, shut down any daemon and server that started and remove temporary directories and the ledger. If the plugin disconnects and the commit status is unclear, retain the lease until the Manager reconciles it. |
+| Reserved or allocated | The Manager retains the server, pipe, quota and ledger. Running CUDA clients and the ledger remain usable during plugin restarts, rolling upgrades and temporary outages. |
+| Client exits | The Manager follows [process slot reconciliation and reclamation](#process-slot-reconciliation-and-reclamation). Once the slot is reclaimed, the same container can continue using the lease. |
+| Container released | The Device Plugin API has no release callback. The Manager cleans up once [lease reconciliation and reclamation](#lease-reconciliation-and-reclamation) confirms the original lease has ended. |
+| Unknown state or server failure | Quarantine the lease, stop assigning it to new containers and mark its device IDs `Unhealthy` through [Device Plugin health reporting](0_1_device-plugin.md#registration-and-health). Preserve the original ledger and generation pending runtime reconciliation or operator action. Test MPS server crashes, Manager restarts and node restarts separately. |
 
-启动 daemon 前，Manager 须先持久化启动意图。已尝试启动但结果不明时保留租约、设备 ID 和目录，持续核对迟到的 PID 文件。已确认未启动的批次成员可以清理。需要关闭 daemon 时，先核实并持久化 PID 和启动时间，再发送 `quit`。若命令失败或 Manager 重启，使用已保存的身份确认原进程是否退出。缺少退出证据时保留待回收租约。
+Before starting a daemon, the Manager must persist its intent to start it. If the outcome of a start attempt is unknown, retain the lease, device IDs and directories and keep checking for a delayed PID file. Batch members known never to have started can be cleaned up. Before sending `quit`, verify and persist the daemon PID and start time. If the command fails or the Manager restarts, use the saved identity to check whether the original process exited. Keep the lease pending reclamation until there is evidence of exit.
 
-## Manager 维护与故障
+## Manager maintenance and failures
 
-计划内操作遵循[节点下线与排空](0_5_image-and-helm.md#节点下线与排空)。排空后由原 Manager 按[租约回收条件](#租约核对与回收)完成清理。节点下线本身不能证明某个租约已经结束。
+Follow [taking a node offline and draining it](0_5_image-and-helm.md#taking-a-node-offline-and-draining-it) for planned operations. After the drain, the original Manager performs cleanup under the [lease reclamation criteria](#lease-reconciliation-and-reclamation). Taking a node offline alone does not prove that a particular lease has ended.
 
-Manager 容器意外退出、Pod 被驱逐或节点故障可能导致对应 Server 和 CUDA Context 丢失，不承诺业务连续性。Manager 启动时读取节点状态并对账。Server 已丢失或身份缺失时隔离相关租约，保留原代次和账本，不得通过创建同名 Server 让旧分配通过 PreStart。运维下线故障节点，必要时重建受影响的业务 Pod。确认旧分配结束并完成回收后，对应设备 ID 自动恢复为 `Healthy`，才能重新使用对应资源。
+An unexpected Manager container exit, Pod eviction or node failure can destroy the corresponding server and CUDA contexts. Workload continuity is not guaranteed. On startup, the Manager reads and reconciles node state. If a server is gone or its identity is missing, quarantine the affected leases and preserve their generations and ledgers. Never create a server with the same name to let an old allocation pass PreStart. Operators take the affected node offline and recreate affected workload Pods if needed. Once the old allocation has ended and reclamation is complete, the corresponding device IDs automatically return to `Healthy`. Only then can the resources be reused.
 
-## 隔离与设备健康状态
+## Quarantine and device health
 
-Manager 区分**临时健康核验失败**与**生命周期隔离**，并将不可用租约的设备 ID 提供给 [Device Plugin](0_1_device-plugin.md#注册与健康状态) 上报 `Unhealthy`：
+The Manager distinguishes **temporary health check failures** from **lifecycle quarantine**. It passes the device IDs of unavailable leases to the [Device Plugin](0_1_device-plugin.md#registration-and-health) for reporting as `Unhealthy`.
 
-| 场景 | 租约与设备行为 | 允许恢复为 `Healthy` 的条件 |
+| Scenario | Lease and device behavior | Conditions for returning to `Healthy` |
 | --- | --- | --- |
-| 正常运行的已保留租约 | 保持 `Healthy`，由 Kubelet 管理已分配资源，避免重复扣减 | 保持 `Healthy` |
-| 临时健康核验失败 | 上报 `Unhealthy` 并撤销 MPS 确认 | 原租约身份和完整健康核验重新通过，且无生命周期隔离 |
-| Server 丢失或身份缺失 | 保留代次、账本和隔离状态，拒绝 `PreStart` | 旧分配结束并完成安全回收 |
-| 原 Pod 已结束但仍有 MPS 客户端 | 持久化 `draining` 隔离状态，拒绝 `PreStart`，不提前发送 `quit`，继续核对运行时与客户端 | 满足全部回收条件并完成清理 |
-| 租约滞留在 `creating` 或 `retiring` 阶段 | 保持 `Unhealthy`，不得分给新容器 | 确认创建结果或完成安全回收，按最终租约状态上报 |
+| Reserved lease operating normally | Stay `Healthy`. The kubelet tracks allocated resources so capacity is not deducted twice. | Remain `Healthy` |
+| Temporary health check failure | Report `Unhealthy` and revoke MPS confirmation. | The original lease identity and all health checks pass again, and the lease is free of lifecycle quarantine. |
+| Server lost or identity missing | Preserve the generation, ledger and quarantine state. Reject `PreStart`. | The old allocation has ended and safe reclamation is complete. |
+| Original Pod ended with MPS clients still connected | Persist the `draining` quarantine state, reject `PreStart`, defer `quit` and keep checking the runtime and clients. | All reclamation conditions are met and cleanup is complete. |
+| Lease stuck in `creating` or `retiring` | Stay `Unhealthy` and prevent assignment to new containers. | Confirm the creation outcome or complete safe reclamation, then report health according to the resulting lease state. |
 
-启动恢复与周期对账须限制单租约核验耗时，区分“已执行核验并失败”与“本轮总预算耗尽、尚未核验”。总预算耗尽时跳过未执行项，已取得过可信状态的租约保留原健康状态并由后续轮次按轮转顺序优先核验，避免单个慢查询误隔离正常租约；启动恢复阶段尚未取得可信状态的租约按保守策略先记为 `Unhealthy`，待核验通过后恢复。设备健康状态不能代替 Hook 的 MPS 确认证据，也不延长确认有效期。
+Startup recovery and periodic reconciliation must bound the time spent checking each lease. Distinguish a failed check from a check skipped because the round ran out of time. When the overall time budget expires, skip outstanding checks. Leases with a previously verified state retain their health status and receive priority in subsequent rounds on a rotating basis. This prevents one slow query from quarantining healthy leases. During startup recovery, mark leases with no verified state `Unhealthy` until they pass verification. Device health cannot substitute for the Hook's evidence of MPS confirmation or extend its validity.
 
-## 进程槽位核对与回收
+## Process slot reconciliation and reclamation
 
-节点管理进程负责复用共享账本中的进程槽位。周期核对、Hook 正常退出通知、登记时发现槽位已满都可触发核对。通知沿租约自己的共享账本传递，管理进程合并重复通知。心跳超时和退出通知都只触发核对。
+The Manager handles process slot reuse in the shared ledger. Periodic checks, normal exit notifications from the Hook and a full slot table during registration can all trigger reconciliation. Notifications travel through the lease's own shared ledger. The Manager coalesces duplicates. Heartbeat timeouts and exit notifications only trigger a check.
 
-即使从未在 MPS 客户端列表中观察到原进程，也可回收已核实退出的零余额槽位。节点先取得待核对记录，再从运行时核对挂载同一租约账本的容器实例，并在节点侧核对该容器 cgroup 内的进程、PID 命名空间中的 PID 和启动时间。核对过程需要确认容器身份和进程可见范围始终有效。读取进程子文件失败时，只有另行确认该进程目录已经消失，或根据前后启动时间确认原身份已被替换，才能跳过。其他不完整证据使本轮相关回收失效。节点在同一轮中成功取得对应 Server 的 MPS 客户端列表，并确认其中无该记录对应的客户端。无法判定客户端归属时保留待核对记录。
+A zero-balance slot can be reclaimed after the original process is verified to have exited, even if it never appeared in the MPS client list. The Manager first collects candidate records, then checks the runtime for container instances mounting the same lease ledger. On the host, it checks processes in the container's cgroup, their PIDs in the PID namespace and their start times. Container identity and the scope of process visibility must remain valid throughout the check. If reading a file in a process directory fails, the Manager may skip the process only if it independently confirms the directory has disappeared or a change in start time proves the original identity has been replaced. Any other incomplete evidence invalidates the affected reclamation attempt for that round. In the same round, the Manager must successfully fetch the corresponding server's MPS client list and confirm that no client matches the record. Retain the record if client ownership is unclear.
 
-回收前持账本锁复核租约账本及槽位身份，确认同一进程已经退出、已提交用量、在途预扣和 Managed 用量均为零。回收时同时清除该槽位的 MPS 确认和校准补记。可能存在未完成 GPU 工作、显存池保留量或跨进程引用的记录继续保留，直到有足够证据确认可解除；异步池或 VMM IPC 操作在调用期间临时禁止回收。成功建立引用或无法排除引用的结果保留该标记，确认未建立保留资源的失败只撤销本次临时标记，保留原有的不可回收原因。开始新的池或 IPC 操作时，若账本仍有无法解释的旧临时标记，先将旧标记转为不可回收状态，再记录本次尝试。新租约使用 v3 账本记录槽位是否可能仍有显存池或跨进程引用，需要同时部署支持 v3 的节点管理进程和 Hook。已有 v1、v2 账本保留原来的已关联宿主机 PID 回收路径。
+Before reclaiming a slot, lock the ledger and recheck the lease ledger and slot identities. Confirm that the same process has exited and that committed usage, in-flight reservations and managed memory usage are all zero. Clear the slot's MPS confirmation and calibration adjustment when reclaiming it. Retain records that may have unfinished GPU work, memory retained by a pool or cross-process references until there is sufficient evidence to release them.
 
-MPS 客户端列表用于核对连接状态。正在执行的 kernel 是否已完成或被取消，需要单独验证目标 Jetson 驱动的语义。Jetson Orin NX 的 CUDA 12.6 实测中，三次在 kernel 开始后发送 SIGKILL，进程约 118 ms 后从 MPS 列表消失，结束标记在观测窗口内均未出现。同步退出对照先写入结束标记，进程随后断开。这组结果无法区分 kernel 被取消与其他驱动内部终止路径，因此连接消失不能作为 kernel 已正常完成或已安全收尾的证据。共享的在途 GPU 工作标记和解除规则待设计评审。板上报告为 `/home/nvidia/shouren/p01-followup.xMuIgK/report.md`。
+Asynchronous pool and VMM IPC operations temporarily block reclamation for the duration of the call. If the call establishes a reference or its outcome cannot rule one out, keep the block. If it fails without retaining resources, remove only the temporary block for this attempt and preserve any earlier reasons for blocking reclamation. When starting a new pool or IPC operation, first convert any unexplained temporary block already in the ledger into a persistent block, then record the new attempt. New leases use a v3 ledger to track possible memory pool or cross-process references per slot. Deploy a v3-compatible Manager and Hook together. Existing v1 and v2 ledgers retain the original reclamation path for records already associated with a host PID.
 
-## 租约核对与回收
+The MPS client list establishes connection status. Whether a running kernel completed or was canceled requires separate verification on the target Jetson driver. In three Jetson Orin NX trials with CUDA 12.6, the test sent SIGKILL after the kernel started. The process disappeared from the MPS list after about 118 ms and the completion marker never appeared during the observation window. In the synchronized exit control, the process wrote the completion marker before disconnecting. These results cannot distinguish kernel cancellation from other internal driver termination paths. A disconnect therefore does not prove normal kernel completion or safe cleanup. A shared marker for in-flight GPU work and the rules for clearing it await design review. The on-device report is at `/home/nvidia/shouren/p01-followup.xMuIgK/report.md`.
 
-Pod 终止或删除事件、Hook 心跳超时都触发节点管理进程核对。节点管理进程也定期核对未完成的租约，覆盖容器启动失败、从未写过心跳和漏收 Pod 事件的情况。心跳超时只触发核对。即使心跳尚未超时，节点已确认租约结束也可以回收。
+## Lease reconciliation and reclamation
 
-节点管理进程在分配完成后，用 Kubernetes v1.28 PodResources `List` 中的资源名与设备 ID 集合核对分配，再通过 containerd 的运行时记录确认并保存租约代次关联的 Pod UID 和容器实例。PodResources 返回的命名空间、Pod 名称和容器名用于查找，Pod UID 与容器实例用于区分同名重建和同一 Pod 内的容器重启。 [Kubernetes v1.28 PodResources](https://github.com/kubernetes/kubernetes/blob/v1.28.0/staging/src/k8s.io/kubelet/pkg/apis/podresources/v1/api.proto)
+Pod termination or deletion events and Hook heartbeat timeouts trigger reconciliation by the Manager. The Manager also periodically checks outstanding leases to cover container startup failures, leases that never received a heartbeat and missed Pod events. A heartbeat timeout only triggers a check. A lease confirmed to have ended can be reclaimed even before its heartbeat times out.
 
-回收前，节点管理进程须确认同一租约代次满足以下条件。
+After allocation, the Manager matches the resource name and device ID set against Kubernetes v1.28 PodResources `List`. It then uses containerd runtime records to verify and persist the Pod UID and container instance associated with the lease generation. The namespace, Pod name and container name from PodResources serve as lookup keys. The Pod UID and container instance distinguish a recreated Pod with the same name from a container restart within the same Pod. See [Kubernetes v1.28 PodResources](https://github.com/kubernetes/kubernetes/blob/v1.28.0/staging/src/k8s.io/kubelet/pkg/apis/podresources/v1/api.proto).
 
-1. containerd 已确认原容器实例停止，且该代次没有仍在使用的容器。对从未启动的分配，须确认该代次已无正在创建或待启动的容器。
-2. 原分配已结束，Kubelet 不会再用该代次启动容器。同一 Pod 的容器重启仍可使用该分配时，应保留租约。
-3. 对应 MPS 客户端已断开。若仍有客户端连接或断开状态无法确认，继续保留租约。
+Before reclamation, the Manager must verify all of the following for the same lease generation.
 
-Pod 已从 API 消失、单次 PodResources 没有记录、心跳停止或 MPS 客户端列表一时为空，均不足以单独确认租约结束。遇到节点数据源不可用或归属无法确认时，保留该代次并待下一轮核对。
+1. containerd confirms that the original container instance has stopped and no container still uses the generation. For an allocation that never started, verify that no container for that generation is being created or awaiting startup.
+2. The original allocation has ended and the kubelet will no longer start a container with that generation. Keep the lease if a container restart in the same Pod can still use the allocation.
+3. The corresponding MPS clients have disconnected. Retain the lease if any clients remain connected or their disconnection cannot be verified.
 
-满足条件后，由节点管理进程停止该代次的 daemon/server，清理 pipe、Hook 配置和共享账本。清理完成后释放该代次，后续新分配使用新实例和新目录代次。
+A Pod disappearing from the API, one missing PodResources entry, a stopped heartbeat or a momentarily empty MPS client list is insufficient on its own to establish that a lease has ended. If a node data source is unavailable or ownership is uncertain, retain the generation for the next round.
 
-分配阶段的持久化交接见 [0.1.2 容器分配](0_1_2_container-allocation.md)。
+Once the conditions are met, the Manager stops the daemon and server for that generation and removes the pipe, Hook configuration and shared ledger. Release the generation only after cleanup. Subsequent allocations use fresh instances and a new generation of directories.
+
+For the durable handoff during allocation, see [0.1.2 Container allocation](0_1_2_container-allocation.md).

@@ -1,39 +1,41 @@
-# 0.3.1 MPS 与 Hook 的限额切换
+# 0.3.1 Switching between MPS and Hook enforcement
 
-上级 [0.3 CUDA Hook](0_3_cuda-hook.md)
+**English** | [简体中文](0_3_1_quota-switching_cn.md)
 
-| 客户端状态和分配路径 | Hook 行为 | MPS 行为 |
+Parent [0.3 CUDA Hook](0_3_cuda-hook.md)
+
+| Client state and allocation path | Hook behavior | MPS behavior |
 | --- | --- | --- |
-| 单进程、MPS 确认仍有效、本次 API 的限额覆盖已验证、没有 Managed Memory | 从第一笔申请起登记、预扣、计量并记录结果。预扣用于记账和后续模式切换，额度检查交给 MPS。 | 执行每进程上限。 |
-| 单进程、请求为 Managed Memory 或仍有 Managed Memory 在途或持有 | 对本次及后续已覆盖的申请执行合计检查，预计用量超过配额时，在调用真实 CUDA 分配前返回 OOM。 | 继续执行已覆盖路径的每进程上限。 |
-| 第 2 个及后续 CUDA 进程加入 | 在同一进程间锁内完成登记、合计检查和预扣。所有进程后续的已覆盖申请都检查共享余额。 | 继续执行每进程上限。 |
-| MPS 确认缺失、被撤销或已过期，或本次 API 的覆盖状态无法确认 | 对已支持计量的申请从第一笔起执行 Hook 额度检查。初始化或账本状态不可靠时拒绝申请。 | 已确认的进程级限制继续生效。 |
+| One process, valid MPS confirmation, verified limit coverage for this API and no managed memory | Register, reserve, account for usage and record outcomes from the first request. Use reservations for accounting and subsequent mode changes. Delegate quota checks to MPS. | Enforce the per-process limit. |
+| One process requesting managed memory or with managed memory held or in flight | Check aggregate usage for this and subsequent covered requests. Return OOM before calling the underlying CUDA allocator if projected usage exceeds the quota. | Continue enforcing the per-process limit on covered paths. |
+| A second or subsequent CUDA process joins | Register, check aggregate usage and reserve under the same interprocess lock. All processes check the shared balance on subsequent covered requests. | Continue enforcing the per-process limit. |
+| MPS confirmation missing, revoked or expired, or coverage of this API uncertain | Enforce the quota in the Hook from the first request on paths with accounting support. Reject requests if initialization or ledger state is unreliable. | Verified process-level limits remain in effect. |
 
-进程身份由 PID 和启动时间标识，并绑定至当前容器和租约代次。Hook 执行共享检查时，预计用量包含已提交用量、其他正在执行的预扣、有效的 MPS 校准补记及本次请求。本次请求只计一次。第二个进程登记后即开始合计检查，避免两路各用一份 MPS 限额。128 MiB 例中，A 持有 80 MiB 时，B 的 80 MiB 请求返回 OOM；A 释放后 B 可以重试。如果等到第 3 个进程才检查，板上两个客户端已能同时持有 160 MiB。
+A process identity consists of its PID and start time and is bound to the current container and lease generation. When the Hook checks the shared quota, projected usage includes committed usage, other in-flight reservations, valid MPS calibration adjustments and the current request. Count the current request exactly once. Aggregate checks begin as soon as the second process registers so two clients cannot each consume the full MPS limit. For a 128 MiB quota, if A holds 80 MiB, B's request for 80 MiB returns OOM. B can retry after A frees its memory. In tests on the board, deferring checks until the third process allowed two clients to hold 160 MiB simultaneously.
 
-Managed Memory 的模式判断和预扣在同一把锁内完成。第一笔 Managed 请求当场执行合计检查。只要仍有已提交的 Managed 用量或未完成的 Managed 预扣，后续已覆盖的普通申请也要检查合计额度。若采样已发现既有用量超额，下一次需要由 Hook 检查的申请提前返回 OOM。
+The Hook selects the mode and reserves managed memory under the same lock. The first managed memory request immediately triggers an aggregate check. While any committed managed memory or pending managed memory reservation remains, subsequent covered ordinary allocations must also pass the aggregate check. If sampling has already detected excess usage, the next request subject to Hook enforcement returns OOM before allocation.
 
-Hook 在调用真实 CUDA 分配前预扣。驱动失败时立即回滚，正常释放后按 API 对应的结束时机归还。所有 Managed 分配和预扣归还后，若仍是单进程且 MPS 限额已确认，恢复仅记账。从多进程回到单进程时，还要由节点侧确认其他进程退出、MPS 客户端断开及账本已经对齐。在这些状态确认前继续由 Hook 执行合计检查。
+The Hook reserves memory before calling the underlying CUDA allocator. It rolls back immediately on driver failure and credits a successful free at the completion point defined for the API. Once all managed allocations and reservations have been released, accounting-only mode resumes if there is still just one process and the MPS limit is confirmed. When returning from multiple processes to one, the Manager must also verify that the other processes have exited, their MPS clients have disconnected and the ledger has been reconciled. The Hook continues aggregate enforcement until these checks pass.
 
-## 有效的 MPS 确认
+## Valid MPS confirmation
 
-节点管理进程核对同一租约代次、MPS Server 实例、客户端进程身份和物理 GPU。Server 实例与客户端身份均须能区分 PID 复用。读取客户端列表前记录候选宿主机进程启动时间，读取后核对容器 PID、账本挂载和启动时间，并在发布前再次核对。任一证据缺失或不一致时，该客户端的确认按未知处理。确认需要同时具备当前 Server 与客户端关联的正向证据，以及本租约在该 GPU 上对该客户端实际生效、且不高于容器配额的 MPS 上限。Server 配置可以作为证据的一部分。存在客户端限额设置时，按可验证的生效值判断和采样。仅存在旧 PID、已写入配置或进程仍在写心跳时，确认仍为未知。 [NVIDIA MPS 显存限额](https://docs.nvidia.com/deploy/mps/latest/when-to-use-mps.html#mps-device-memory-limit)
+The Manager verifies the same lease generation, MPS server instance, client process identity and physical GPU. Both server and client identities must distinguish reused PIDs. Before reading the client list, record the candidate host process's start time. After reading the list, check the container PID, ledger mount and start time, then check them again before publishing. If any evidence is missing or inconsistent, treat the client's confirmation as unknown. Confirmation requires positive evidence linking the client to the current server and proof that the lease's effective MPS limit for that client on that GPU is at most the container quota. Server configuration can contribute to this evidence. If a client limit is set, use the verifiable effective value for decisions and sampling. An old PID, a written configuration or an active heartbeat alone leaves confirmation unknown. See [NVIDIA MPS memory limits](https://docs.nvidia.com/deploy/mps/latest/when-to-use-mps.html#mps-device-memory-limit).
 
-| 观测 | 确认如何失效或更新 |
+| Observation | How confirmation changes |
 | --- | --- |
-| 本轮核对成功且证据完整 | 发布新的有效确认，记录该轮开始时刻、证据对应的身份及生效额度。仅接受同一代次和当前身份的结果。 |
-| 查询报错、超时、结果无法解析或缺少必要证据 | Manager 在发现失败后撤销受影响的确认。下次 Hook 检查按未知处理。若账本暂时无法写入，旧确认仍受原截止时间约束，之后由 Hook 自行回退。 |
-| 确认客户端已断开、Server 实例更换、关联身份或有效额度变化 | 立即撤销旧确认。可验证断开时记录断开，证据不全时记为未知。Server 恢复或客户端重新连接后，完整核对成功才能重新确认。迟到响应不得覆盖更新的撤销结果。 |
-| Manager 停止、刷新被阻塞或漏掉核对 | Hook 在旧确认到期时自行回退。Manager 启动或重启后，先把继承的确认视为未知，再用新观测建立确认。 |
+| Reconciliation succeeds with complete evidence | Publish a new confirmation with the start time of the round, the verified identities and the effective limit. Accept results only for the same generation and current identities. |
+| Query error, timeout, unparseable result or missing evidence | The Manager revokes affected confirmations when it detects failure. The next Hook check treats them as unknown. If the ledger is temporarily unwritable, the old confirmation retains its original deadline and the Hook falls back on its own at expiry. |
+| Verified client disconnect, server replacement or change of identity or effective limit | Revoke the old confirmation immediately. Record a verified disconnection as disconnected and incomplete evidence as unknown. After server recovery or client reconnection, require full successful verification before confirming again. Late responses must never supersede a newer revocation. |
+| Manager stops, refresh stalls or a check is missed | The Hook falls back automatically when the old confirmation expires. On startup or restart, the Manager treats inherited confirmations as unknown until it can establish new ones from fresh observations. |
 
-## 有效期
+## Validity period
 
-保留 **20 秒**周期核对。确认的首版有效期为 **35 秒**，以当前 20 秒周期和 12 秒单轮对账超时为参考，留出少量调度裕量。板上验收记录实际刷新间隔和回退情况。超出有效期时应用继续走 Hook 限额路径。 [当前核对周期](../../internal/node/transport.go) · [单轮对账超时](../../internal/node/types.go)
+Keep the **20-second** reconciliation interval. The initial confirmation lifetime is **35 seconds**, allowing a small scheduling margin over the current 20-second interval and 12-second timeout per round. Record actual refresh intervals and fallback behavior during on-device acceptance testing. After expiry, the application continues with Hook enforcement. See the [current reconciliation interval](../../internal/node/transport.go) and [timeout per round](../../internal/node/types.go).
 
-有效期从提供该次确认的核对开始时刻起算。只有完成一轮新的正向核对才能刷新截止时间，重发旧结果、Hook 心跳及校准采样均不续期。Hook 判断时要求当前时间严格早于截止时间。Manager 和 Hook 在 Jetson 上按同一节点启动和可比较的 `CLOCK_BOOTTIME` 时钟域计算，包括系统挂起时间。时间戳缺失、读取失败、不可比较、早于确认开始时刻或跨节点启动时，按未知处理。 [Linux 时钟定义](https://man7.org/linux/man-pages/man2/clock_gettime.2.html)
+Validity begins when the check that produced the confirmation started. Only a fresh successful verification can extend the deadline. Replaying an old result, a Hook heartbeat or a calibration sample cannot renew it. The Hook requires the current time to be strictly earlier than the deadline. On Jetson, the Manager and Hook use comparable `CLOCK_BOOTTIME` timestamps from the same node boot, including time spent suspended. Treat confirmation as unknown if timestamps are missing, unreadable, incomparable, earlier than the start of verification or from different boots. See [Linux clock definitions](https://man7.org/linux/man-pages/man2/clock_gettime.2.html).
 
-当前 Jetson Orin 上，只有普通 `cuMemAlloc_v2` 路径（包含实际转到该入口的调用）可把额度判定交给 MPS。Hook 通过运行时 CUDA 接口核对单一集成 GPU、当前 Context 以及有效 MPS 确认下可归因的显存读数。平台能力、客户端实际额度或当前 API 覆盖缺少证据时执行 Hook 检查，无需匹配固定的 CUDA 版本号。显存池异步分配和 VMM 等路径默认执行共享额度检查。
+On the current Jetson Orin platform, only the ordinary `cuMemAlloc_v2` path, including calls that actually reach that entry point, may delegate quota decisions to MPS. The Hook uses CUDA interfaces at runtime to verify a single integrated GPU, the current context and attributable memory readings under a valid MPS confirmation. If evidence of platform capabilities, the effective client limit or coverage for this API is missing, the Hook enforces the quota. No fixed CUDA version match is required. Asynchronous pool allocations, VMM and similar paths use shared quota checks by default.
 
-每次受支持申请在共享账本锁内重新判断确认及本次 API，再预扣。撤销或过期不作为进程退出或租约结束的证据。已进入 CUDA 的申请继续按原规则提交或回滚。新 Hook 将缺少确认元数据的旧账本视为未知，存量账本在运行中保留原布局。启用修订的部署须先排空仍加载旧 Hook 的容器，并使新分配使用配套的 Manager 和新版 Hook。
+For every supported request, the Hook rechecks confirmation and the current API under the shared ledger lock before reserving memory. Revocation or expiry does not establish process exit or lease termination. Requests already inside CUDA commit or roll back under the original rules. The new Hook treats older ledgers without confirmation metadata as unknown and preserves existing layouts at runtime. Before deploying this revision, drain containers that still have the old Hook loaded. New allocations must use matching releases of the Manager and Hook.
 
-各分配路径的适用条件见 [0.3.2 CUDA API 的计量与边界](0_3_2_memory-accounting.md)。[MPS 校准补记](0_3_2_memory-accounting.md#mps-校准与去重)按进程和 GPU 去重，[校准触发](0_3_2_memory-accounting.md#校准触发与时效)采用周期与关键事件刷新。同步额度检查、预扣与回滚继续按本节的进程模式执行。
+See [0.3.2 CUDA memory accounting and its limits](0_3_2_memory-accounting.md) for the conditions on each allocation path. Deduplicate [MPS calibration adjustments](0_3_2_memory-accounting.md#mps-calibration-and-deduplication) by process and GPU. [Calibration triggers](0_3_2_memory-accounting.md#calibration-triggers-and-timing) include periodic refreshes and key events. Synchronous quota checks, reservations and rollbacks continue to follow the process modes defined here.

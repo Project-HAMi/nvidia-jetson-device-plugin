@@ -1,8 +1,12 @@
-# Jetson GPU 显存 Device Plugin
+# Jetson GPU Memory Device Plugin for Kubernetes
 
-面向 Jetson Orin 上受控的 Kubernetes CUDA 工作负载。默认资源名为 `jetson.nvidia.com/gpumem`，每个整数单位对应 1 MiB。支持的 CUDA 路径和配额语义见 [Spec](docs/spec/0_goal.md)。
+**English** | [简体中文](README_cn.md)
 
-## 构建镜像
+This Kubernetes device plugin lets workloads on NVIDIA Jetson Orin request GPU memory in **1 MiB units**. Set the default resource `jetson.nvidia.com/gpumem` to `128` to request 128 MiB for a container. All CUDA processes in that container share the quota.
+
+Jetson's CPU and integrated GPU share system memory. NVIDIA Multi-Process Service (MPS) limits each CUDA client. A preloaded CUDA Hook tracks usage across processes and enforces the container quota without NVML. **Enforcement is application-level** and covers supported CUDA calls in controlled workload images. It does not guarantee physical memory isolation. See the [design and supported CUDA paths](docs/spec/0_goal.md).
+
+## Build the image
 
 ```sh
 export IMAGE_REPOSITORY=registry.example.com/jetson/jetson-gpumem
@@ -11,9 +15,9 @@ make image IMAGE="$IMAGE_REPOSITORY:$IMAGE_TAG"
 make image-push IMAGE="$IMAGE_REPOSITORY:$IMAGE_TAG"
 ```
 
-多阶段构建以 Linux arm64 为目标，将镜像加载到本地。从 amd64 运行时，Buildx 构建器须能执行 arm64 的 CUDA 编译阶段，例如使用 arm64 构建节点或已配置的模拟支持。显式推送前通过 Docker 的登录配置向目标仓库认证。发布记录保存镜像摘要、Chart 版本、源码 revision 及配套 Manager 和 Hook 版本。使用唯一标签，升级时核对两个 DaemonSet 和安装容器的实际镜像摘要。
+The multi-stage build loads a Linux arm64 image locally. On amd64, use a Buildx builder that can run the arm64 CUDA compilation stage on an arm64 worker or through emulation. Authenticate to the registry with Docker before pushing. Record the image digest, chart version, source revision, and matching Manager and Hook versions for each release. Use unique tags and verify the running image digests for both DaemonSets and the installer during upgrades.
 
-内网构建可传入 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`、`ALL_PROXY` 和 Go 模块参数，或指定内网的 `GO_BUILD_IMAGE`、`HOOK_BUILD_IMAGE`、`RUNTIME_IMAGE`。
+For private networks, set `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY` and Go module settings as needed. To use internal base images, set `GO_BUILD_IMAGE`, `HOOK_BUILD_IMAGE` and `RUNTIME_IMAGE`.
 
 ```sh
 export HTTPS_PROXY=http://proxy.corp.example:3128
@@ -22,11 +26,11 @@ GOPROXY=https://goproxy.corp.example GONOPROXY=none \
   make image IMAGE="$IMAGE_REPOSITORY:$IMAGE_TAG"
 ```
 
-认证代理使用 `BUILD_HTTP_PROXY_FILE`、`BUILD_HTTPS_PROXY_FILE` 或 `BUILD_ALL_PROXY_FILE` 指定含完整地址的文件。私有 Go 模块可用 `GO_NETRC_FILE` 指定 netrc 文件。构建使用 BuildKit secret 挂载这些文件。仓库拉取与推送的代理、CA 和认证由 Docker 服务或 BuildKit 构建器配置。详见[内网构建与代理](docs/spec/0_5_image-and-helm.md#内网构建与代理)。
+For authenticated proxies, point `BUILD_HTTP_PROXY_FILE`, `BUILD_HTTPS_PROXY_FILE` or `BUILD_ALL_PROXY_FILE` to a file containing the full proxy URL. For private Go modules, set `GO_NETRC_FILE` to the path of a netrc file. BuildKit mounts these files as secrets. Configure proxies, trusted CAs and registry credentials for pulls and pushes on the Docker daemon or BuildKit builder. See [Building on private networks](docs/spec/0_5_image-and-helm.md#internal-builds-and-proxies).
 
-## 安装并验证业务 Pod
+## Install and test a workload Pod
 
-先按 [Chart 节点预检](charts/jetson-gpumem/README.md#节点预检)核对 JetPack、RuntimeClass 和节点预算，再标记节点。示例使用 4096 MiB，请替换为实测预算。
+Follow the [chart preflight checks](charts/jetson-gpumem/README.md#node-preflight-checks) to verify JetPack, the RuntimeClass and the node budget before labeling the node. Replace the example budget of 4096 MiB with a value measured on your hardware.
 
 ```sh
 kubectl label node jetson-orin jetson.nvidia.com/gpumem-group=default
@@ -39,7 +43,7 @@ kubectl -n jetson-system get daemonsets,pods -o wide
 kubectl describe node jetson-orin
 ```
 
-使用受控的 CUDA **业务镜像**运行实际 CUDA 命令。将下面的示例保存为 `pod.yaml`，替换成已有 CUDA 入口的业务镜像。Pod 申请 128 MiB，示例设备组来自当前 Jetson 基线。
+Save the example below as `pod.yaml`. Replace the placeholder with a **workload image** whose entrypoint runs CUDA code and preserves the injected `LD_PRELOAD`. This Pod requests 128 MiB. Use the device groups from your node. The example uses the groups on the test board.
 
 ```yaml
 apiVersion: v1
@@ -68,4 +72,4 @@ kubectl apply -f pod.yaml
 kubectl logs jetson-quota-smoke
 ```
 
-升级、回滚和卸载前按 [Chart 运维说明](charts/jetson-gpumem/README.md#升级回滚与卸载)下线并排空受影响节点。
+Before upgrading, rolling back or uninstalling, take the affected nodes out of service and drain workloads as described in the [chart operations guide](charts/jetson-gpumem/README.md#upgrades-rollbacks-and-removal).
