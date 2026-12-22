@@ -8,8 +8,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -29,17 +31,29 @@ type Options struct {
 	Capacity                                           int
 }
 
+const defaultHealthPollInterval = 2 * time.Second
+
 type allocator interface {
 	Allocate(context.Context, node.Batch) ([]node.Lease, error)
 	Check(context.Context, string, []string) error
 }
 
+type healthReporter interface {
+	Unhealthy(context.Context, string) ([]string, error)
+}
+
 type Service struct {
 	api.UnimplementedDevicePluginServer
-	options Options
-	devices []*api.Device
-	ids     map[string]bool
-	node    allocator
+	options       Options
+	devices       []*api.Device
+	allUnhealthy  []*api.Device
+	ids           map[string]bool
+	node          allocator
+	healthMu      sync.Mutex
+	healthKnown   bool
+	lastUnhealthy []string
+	healthNotify  chan struct{}
+	pollInterval  time.Duration
 }
 
 func New(opt Options, manager allocator) (*Service, error) {
@@ -54,10 +68,17 @@ func New(opt Options, manager allocator) (*Service, error) {
 	if !filepath.IsAbs(opt.HookLibrary) {
 		return nil, errors.New("hook-library must be an absolute host path")
 	}
-	p := &Service{options: opt, node: manager, ids: make(map[string]bool, opt.Capacity)}
+	p := &Service{
+		options:      opt,
+		node:         manager,
+		ids:          make(map[string]bool, opt.Capacity),
+		healthNotify: make(chan struct{}, 1),
+		pollInterval: defaultHealthPollInterval,
+	}
 	for n := 1; n <= opt.Capacity; n++ {
 		id := fmt.Sprintf("mem-%06d", n)
 		p.devices = append(p.devices, &api.Device{ID: id, Health: api.Healthy})
+		p.allUnhealthy = append(p.allUnhealthy, &api.Device{ID: id, Health: api.Unhealthy})
 		p.ids[id] = true
 	}
 	return p, nil
@@ -67,12 +88,120 @@ func (p *Service) GetDevicePluginOptions(context.Context, *api.Empty) (*api.Devi
 	return &api.DevicePluginOptions{PreStartRequired: true}, nil
 }
 
+func (p *Service) notifyHealth() {
+	if p.healthNotify == nil {
+		return
+	}
+	select {
+	case p.healthNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (p *Service) recordHealth(unhealthy []string) {
+	p.healthMu.Lock()
+	p.healthKnown = true
+	p.lastUnhealthy = slices.Clone(unhealthy)
+	p.healthMu.Unlock()
+}
+
+func (p *Service) savedHealth() ([]string, bool) {
+	p.healthMu.Lock()
+	defer p.healthMu.Unlock()
+	if !p.healthKnown {
+		return nil, false
+	}
+	return slices.Clone(p.lastUnhealthy), true
+}
+
+func (p *Service) queryUnhealthy(ctx context.Context) ([]string, bool) {
+	reporter, ok := p.node.(healthReporter)
+	if !ok {
+		return nil, true
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	raw, err := reporter.Unhealthy(queryCtx, p.options.Resource)
+	if err != nil {
+		return nil, false
+	}
+	var filtered []string
+	for _, id := range raw {
+		if p.ids[id] {
+			filtered = append(filtered, id)
+		}
+	}
+	slices.Sort(filtered)
+	return slices.Compact(filtered), true
+}
+
+func (p *Service) deviceList(unhealthy []string, known bool) []*api.Device {
+	if !known {
+		return p.allUnhealthy
+	}
+	if len(unhealthy) == 0 {
+		return p.devices
+	}
+	marked := make(map[string]bool, len(unhealthy))
+	for _, id := range unhealthy {
+		marked[id] = true
+	}
+	list := make([]*api.Device, len(p.devices))
+	for i, dev := range p.devices {
+		health := api.Healthy
+		if marked[dev.ID] {
+			health = api.Unhealthy
+		}
+		list[i] = &api.Device{ID: dev.ID, Health: health}
+	}
+	return list
+}
+
 func (p *Service) ListAndWatch(_ *api.Empty, stream api.DevicePlugin_ListAndWatchServer) error {
-	if err := stream.Send(&api.ListAndWatchResponse{Devices: p.devices}); err != nil {
+	ctx := stream.Context()
+	sent, sentKnown := p.queryUnhealthy(ctx)
+	if sentKnown {
+		p.recordHealth(sent)
+	} else {
+		sent, sentKnown = p.savedHealth()
+		if !sentKnown {
+			log.Printf("initial device health query failed; advertising all devices unhealthy until node manager is reachable")
+		} else {
+			log.Printf("device health query failed on ListAndWatch reconnect; reusing last trusted snapshot (%d unhealthy)", len(sent))
+		}
+	}
+	if err := stream.Send(&api.ListAndWatchResponse{Devices: p.deviceList(sent, sentKnown)}); err != nil {
 		return err
 	}
-	<-stream.Context().Done()
-	return nil
+	if _, ok := p.node.(healthReporter); !ok {
+		<-ctx.Done()
+		return nil
+	}
+	interval := p.pollInterval
+	if interval <= 0 {
+		interval = defaultHealthPollInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		case <-p.healthNotify:
+		}
+		current, ok := p.queryUnhealthy(ctx)
+		if !ok {
+			continue
+		}
+		p.recordHealth(current)
+		if !sentKnown || !slices.Equal(current, sent) {
+			if err := stream.Send(&api.ListAndWatchResponse{Devices: p.deviceList(current, true)}); err != nil {
+				return err
+			}
+			sent, sentKnown = current, true
+		}
+	}
 }
 
 func (p *Service) validate(ids []string, seen map[string]bool) error {
@@ -102,6 +231,7 @@ func (p *Service) Allocate(ctx context.Context, req *api.AllocateRequest) (*api.
 	}
 	leases, err := p.node.Allocate(ctx, batch)
 	if err != nil {
+		p.notifyHealth()
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
 	if len(leases) != len(batch.Requests) {
@@ -140,6 +270,7 @@ func (p *Service) PreStartContainer(ctx context.Context, req *api.PreStartContai
 		return nil, err
 	}
 	if err := p.node.Check(ctx, p.options.Resource, req.DevicesIDs); err != nil {
+		p.notifyHealth()
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
 	return &api.PreStartContainerResponse{}, nil

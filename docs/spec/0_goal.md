@@ -28,7 +28,7 @@
 
 指针分配按实例计量，释放只匹配同地址的活跃实例。异步释放须取得对应 Context 和同步范围的完成证据。CUDA 释放完成后，账本归还失败的实例继续计量并独立重试，不再参与地址匹配。 [分配实例与归还规则](0_3_2_memory-accounting.md#异步释放与地址复用)
 
-当前板卡为 Jetson Orin NX、JetPack 6.2、L4T 36.4.3、CUDA 12.6、旧版 MPS 12060。已实测两套旧版 daemon/server 使用同一块 GPU，两个非特权 Docker 容器可以分别连接各自的 Server。多进程 Hook 验证覆盖直连 CUDA 和旧版 MPS，以及 Driver API 和静态、动态 cudart 的 Runtime API。Kubernetes 端到端接入仍待验证。
+当前板卡为 Jetson Orin NX、JetPack 6.2、L4T 36.4.3、CUDA 12.6、旧版 MPS 12060。已实测两套旧版 daemon/server 使用同一块 GPU，两个非特权 Docker 容器可以分别连接各自的 Server。多进程 Hook 验证覆盖直连 CUDA 和旧版 MPS，以及 Driver API 和静态、动态 cudart 的 Runtime API。单节点 Kubernetes v1.28 的基础配额、进程槽位回收、ONNX Runtime CUDA 推理及隔离租约健康上报已完成板上回归，其余多故障恢复与生产发布项待继续验收，详见 [0.4 验收与实测证据](0_4_validation.md)。
 
 ## 后续独立目标：物理显存硬隔离
 

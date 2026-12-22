@@ -8,6 +8,10 @@
 
 节点管理进程读取稳定的显存 ID 范围和租约状态，核对存量 Server、socket 及账本。插件建立管理会话，启动 gRPC endpoint，向 Kubelet 注册。空节点完成注册时 Server 数量为零。Kubelet 重启后重新注册，保留原设备 ID 和分配映射。
 
+`ListAndWatch` 按[隔离原因与恢复条件](0_2_1_server-lifecycle.md#隔离与设备健康状态)持续向节点管理进程查询处于隔离、退场或健康校验失败状态的租约设备 ID，并将这些 ID 上报为 `Unhealthy`，使 Kubelet 主动避开已隔离设备并扣减可调度余量；正常运行的已保留租约设备保持 `Healthy`。仅在不可用设备集合发生变化时向 Kubelet 推送更新，`Allocate` 或 `PreStartContainer` 遇到节点管理进程报错时立即触发一次刷新。
+
+插件在进程内并发安全地保存最近一次成功取得的可信隔离快照。节点管理进程暂不可达或 `ListAndWatch` 流重连时，沿用最近可信快照，直至成功取得新快照；插件冷启动且从未取得过可信快照时，保守将全部设备上报为 `Unhealthy`（禁止将查询失败解释为零个隔离 ID），待首次查询成功后立即推送真实健康状态。设备健康状态仅用于 Kubelet 调度与分配避让，不能替代 Hook 的 MPS 确认证据，也不延长确认有效期。
+
 插件与 Manager 分属独立 DaemonSet。插件重启、兼容升级或回滚不得终止已分配的 Server、重建账本或中断存量 CUDA 客户端。两个 Pod 启动顺序不固定，Manager 不可达时 `Allocate` 和 `PreStartContainer` 不得返回未经核对的成功结果。socket 恢复后应能重新连接，无需重建业务租约。
 
 ## Pod Informer

@@ -60,7 +60,7 @@ func (m *Manager) Serve(ctx context.Context, listener net.Listener, evidence Evi
 		m.slotWatcher = watcher
 		wake = watcher.wake
 		for _, lease := range m.leases {
-			if lease.Status == "reserved" {
+			if lease.Status == leaseReserved {
 				m.watchSlots(lease)
 			}
 		}
@@ -126,6 +126,18 @@ func (m *Manager) Serve(ctx context.Context, listener net.Listener, evidence Evi
 		m.Signal()
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("POST /unhealthy-devices", func(w http.ResponseWriter, r *http.Request) {
+		var query struct {
+			Resource string `json:"resource"`
+		}
+		if !decode(w, r, &query) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(struct {
+			IDs []string `json:"ids"`
+		}{IDs: m.UnhealthyIDs(query.Resource)})
+	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
@@ -173,6 +185,16 @@ func (c *Client) Check(ctx context.Context, resource string, ids []string) error
 
 func (c *Client) Signal(ctx context.Context, signal PodSignal) error {
 	return c.post(ctx, "/pod-signal", signal, nil)
+}
+
+func (c *Client) Unhealthy(ctx context.Context, resource string) ([]string, error) {
+	var reply struct {
+		IDs []string `json:"ids"`
+	}
+	err := c.post(ctx, "/unhealthy-devices", struct {
+		Resource string `json:"resource"`
+	}{Resource: resource}, &reply)
+	return reply.IDs, err
 }
 
 func (c *Client) post(ctx context.Context, path string, value, reply any) error {

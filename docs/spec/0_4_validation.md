@@ -11,6 +11,7 @@
 - 六轮多进程 MPS 校准，验证 Context、kernel 本地内存和显存池保留量的补记，以及按进程和 GPU 去重、Managed Memory 独立计量和 VMM IPC 重复计量的反例。 [计量与边界](0_3_2_memory-accounting.md#mps-校准与去重)
 - 五轮采样基准及双进程验证，覆盖逐次采样、10 ms 安全点采样、旧样本窗口和 kernel 完成后的事件刷新。 [采样实测](0_3_2_memory-accounting.md#采样开销与触发时机实测)
 - Kubernetes v1.28 同容器进程槽位回收。63 个未运行退出回调的短命 worker 填满剩余槽位，节点恢复后完成按需回收，随后 100 个正常退出 worker 全部成功，长驻进程的 8 MiB 余额保持一致。板上报告为 `/home/nvidia/shouren/k8s-e2e.WuU5Kv/p01.RPkIgg/report.md`。
+- Kubernetes v1.28 下单进程 ONNX Runtime CUDA 推理负载（20 条流式视频样本、10 ms 安全点采样窗口）与 `>= 1 GiB` 读回、隔离租约 `Unhealthy` 上报板上回归。`1023 MiB` 与 `256 MiB` 档位实测启动态 Hook 记账 `144.51 MiB`，推理期 `176.55 MiB` 加 MPS 校准 `48.49 MiB`（合计 `225.04 MiB`）；`128 MiB` 档位触发显存分配 OOM 拦截，`200 / 256 / 512 / 1023 / 1024 / 1536 / 2048 MiB` 均在 CUDA 后端正常运行（`200 MiB` 档位为 3 条样本推理验证，未与上述 `225.04 MiB` 样本混计）；相对无插件基线（`1023 MiB` 档位对照），单帧平均延迟 `57.57 ms -> 59.35 ms`（+3.09%），端到端吞吐（30.09 FPS）与识别结果一致；Manager 重启隔离 1024 MiB 租约后节点 `allocatable` 自动由 `4096` 降至 `3072`，新 1024 MiB Pod 避开隔离 ID 正常启动，清理后恢复 `4096`。
 
 ## 首版应用级 CUDA 显存配额验收
 
@@ -35,6 +36,8 @@
 - 验证两个 CUDA 进程首次登记即写心跳，此后各自每 60 秒刷新同一账本中的记录。一个进程停止刷新但容器或 MPS 客户端仍存活时，超时只触发核对，保留 Server 和文件。
 - 验证 Informer 只把本节点且 `spec.containers` 申请了配置资源名的 Pod 纳入观察。覆盖资源名覆盖、同名 Pod 重建、同一 Pod 的容器重启，以及插件重启后 Informer 重新同步。确认运行阶段用 Pod UID、容器实例和租约代次关联，分配阶段仍只用设备 ID。
 - 验证强制删除 Pod 后旧容器仍在运行时保留租约。覆盖 Pod 已结束但容器从未启动、从未写过心跳的情况，以及心跳尚未超时但节点已确认租约结束的情况。确认仅当旧容器不再使用、Kubelet 不会再用该代次启动容器且 MPS 客户端均已断开时，才关闭对应 Server 并清理 pipe、Hook 配置和账本。
+- 验证 `>= 1 GiB`（如 `1024 MiB`、`1536 MiB`、`2048 MiB`）配额在旧版 MPS 回显 `G` 单位时结合 `server.log` 精确字节通过准入，且覆盖 `server.log` 缺失、超长行、最新记录截断、溢出、字节不匹配与其他 PID 干扰均拒绝准入，补写完整记录后轮询重试成功且超时保留真实根因。
+- 验证隔离租约 `Unhealthy` 上报与恢复：覆盖 Manager 重启或 Server 失活、`draining` 租约（原 Pod 已结束但仍有 MPS 客户端）跨 `PreStart`/`Check`、API 报错与 Manager 重启均保持隔离且不提前发送 `quit`、`ListAndWatch` 同流失联与重连保留旧快照、插件冷启动 Manager 不可达时保守上报全 `Unhealthy`、`Allocate`/`PreStartContainer` 报错立即刷新、以及多租约下单个慢查询超时不误隔离其他正常租约。
 
 ## 进程槽位回收验收
 

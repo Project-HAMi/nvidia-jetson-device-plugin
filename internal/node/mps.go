@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/user"
@@ -140,7 +142,9 @@ func (c Control) Start(ctx context.Context, lease *Lease) error {
 		servers, err := c.pids(ctx, *lease, "get_server_list")
 		switch {
 		case err != nil:
-			lastError = err
+			if lastError == nil || ctx.Err() == nil {
+				lastError = err
+			}
 		case len(servers) != 1:
 			lastError = fmt.Errorf("expected one MPS server, found %d", len(servers))
 		default:
@@ -160,12 +164,15 @@ func (c Control) Start(ctx context.Context, lease *Lease) error {
 			if err := c.checkServerIdentity(*lease); err != nil {
 				return err
 			}
-			lastError = c.readServerLimit(ctx, *lease)
+			limitErr := c.readServerLimit(ctx, *lease)
 			if err := c.checkServerIdentity(*lease); err != nil {
 				return err
 			}
-			if lastError == nil {
+			if limitErr == nil {
 				return nil
+			}
+			if lastError == nil || ctx.Err() == nil {
+				lastError = limitErr
 			}
 		}
 		select {
@@ -190,15 +197,167 @@ func (c Control) checkServerIdentity(lease Lease) error {
 	return nil
 }
 
+type limitReadbackKind int
+
+const (
+	limitInvalid limitReadbackKind = iota
+	limitExact
+	limitCoarse
+)
+
+func classifyMPSLimitReadback(readback string, limitMiB int) limitReadbackKind {
+	if limitMiB <= 0 {
+		return limitInvalid
+	}
+	if readback == fmt.Sprintf("%dM", limitMiB) {
+		return limitExact
+	}
+	// Legacy MPS 12060 formats get_device_pinned_mem_limit >= 1 GiB using
+	// integer-truncated GiB/TiB units (e.g. 1024M/1536M -> "1G", 2048M -> "2G")
+	// while still enforcing the exact byte limit logged in server.log.
+	if limitMiB >= 1024 && limitMiB < 1024*1024 && readback == fmt.Sprintf("%dG", limitMiB/1024) {
+		return limitCoarse
+	}
+	if limitMiB >= 1024*1024 && readback == fmt.Sprintf("%dT", limitMiB/(1024*1024)) {
+		return limitCoarse
+	}
+	return limitInvalid
+}
+
+const maxServerLogLineBytes = 1 << 20
+
+func readServerLogLine(reader *bufio.Reader) (string, bool, error) {
+	var buf []byte
+	for {
+		frag, err := reader.ReadSlice('\n')
+		if len(buf)+len(frag) > maxServerLogLineBytes {
+			return "", false, fmt.Errorf("MPS server log line exceeds %d bytes", maxServerLogLineBytes)
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return string(buf), true, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if len(buf) == 0 {
+				return "", false, nil
+			}
+			return string(buf), true, nil
+		}
+		return "", false, err
+	}
+}
+
+func parseServerLogLimit(r io.Reader, serverPID int) (uint64, bool, error) {
+	const genericPrefix = "Device pinned memory limit"
+	const otherDevicePrefix = "Device pinned memory limit for device "
+	const device0Prefix = "Device pinned memory limit for device 0"
+	const marker = "Device pinned memory limit for device 0 set to 0x"
+	const suffix = " bytes"
+
+	reader := bufio.NewReader(r)
+	var found uint64
+	var ok bool
+	var parseErr error
+	for {
+		rawLine, hasLine, err := readServerLogLine(reader)
+		if err != nil {
+			return 0, false, err
+		}
+		if !hasLine {
+			break
+		}
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "[") {
+			continue
+		}
+		header, body, hasHeader := strings.Cut(line[1:], "]")
+		if !hasHeader {
+			continue
+		}
+		fields := strings.Fields(header)
+		if len(fields) < 4 || fields[len(fields)-2] != "Server" {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[len(fields)-1])
+		if err != nil || pid != serverPID {
+			continue
+		}
+		body = strings.TrimSpace(body)
+		if !strings.HasPrefix(body, genericPrefix) {
+			continue
+		}
+		if strings.HasPrefix(body, otherDevicePrefix) && !strings.HasPrefix(body, device0Prefix) {
+			continue
+		}
+		// A new device-0 limit record for this server invalidates any earlier value
+		// until the new record parses cleanly in full.
+		found, ok = 0, false
+		rest, hasMarker := strings.CutPrefix(body, marker)
+		if !hasMarker {
+			parseErr = fmt.Errorf("incomplete MPS pinned memory limit entry for server %d: %q", serverPID, body)
+			continue
+		}
+		hexValue, hasSuffix := strings.CutSuffix(rest, suffix)
+		if !hasSuffix || hexValue == "" {
+			parseErr = fmt.Errorf("incomplete MPS pinned memory limit entry for server %d: %q", serverPID, body)
+			continue
+		}
+		limitBytes, err := strconv.ParseUint(hexValue, 16, 64)
+		if err != nil {
+			parseErr = fmt.Errorf("invalid MPS pinned memory limit entry for server %d: %w", serverPID, err)
+			continue
+		}
+		found, ok, parseErr = limitBytes, true, nil
+	}
+	if parseErr != nil {
+		return 0, false, parseErr
+	}
+	return found, ok, nil
+}
+
+func verifyServerLogLimit(lease Lease) error {
+	if lease.LimitMiB <= 0 || uint64(lease.LimitMiB) > math.MaxUint64/bytesPerMiB {
+		return fmt.Errorf("invalid MPS limit %d MiB for server %d", lease.LimitMiB, lease.ServerPID)
+	}
+	logPath := filepath.Join(lease.Log, "server.log")
+	file, err := os.Open(logPath)
+	if err != nil {
+		return fmt.Errorf("read MPS server log for server %d: %w", lease.ServerPID, err)
+	}
+	defer file.Close()
+	actual, ok, err := parseServerLogLimit(file, lease.ServerPID)
+	if err != nil {
+		return fmt.Errorf("parse MPS server log %s: %w", logPath, err)
+	}
+	if !ok {
+		return fmt.Errorf("missing exact pinned memory limit in %s for server %d", logPath, lease.ServerPID)
+	}
+	want := uint64(lease.LimitMiB) * bytesPerMiB
+	if actual != want {
+		return fmt.Errorf("unexpected MPS byte limit for server %d: 0x%x, want 0x%x", lease.ServerPID, actual, want)
+	}
+	return nil
+}
+
 func (c Control) readServerLimit(ctx context.Context, lease Lease) error {
+	if lease.LimitMiB <= 0 {
+		return fmt.Errorf("invalid MPS limit %d MiB for server %d", lease.LimitMiB, lease.ServerPID)
+	}
 	readback, err := c.command(ctx, lease, fmt.Sprintf("get_device_pinned_mem_limit %d 0", lease.ServerPID))
 	if err != nil {
 		return err
 	}
-	if readback != fmt.Sprintf("%dM", lease.LimitMiB) {
-		return fmt.Errorf("unexpected MPS limit for server %d: %q", lease.ServerPID, readback)
+	switch classifyMPSLimitReadback(readback, lease.LimitMiB) {
+	case limitExact:
+		return nil
+	case limitCoarse:
+		return verifyServerLogLimit(lease)
+	default:
+		return fmt.Errorf("unexpected MPS limit for server %d: %q (want %dM)", lease.ServerPID, readback, lease.LimitMiB)
 	}
-	return nil
 }
 
 func (c Control) Check(ctx context.Context, lease Lease) error {

@@ -26,6 +26,11 @@ const (
 	daemonNotStarted daemonLaunch = "not-started"
 	daemonStarting   daemonLaunch = "starting"
 	daemonExited     daemonLaunch = "exited"
+
+	leaseCreating = "creating"
+	leaseReserved = "reserved"
+	leaseDraining = "draining"
+	leaseRetiring = "retiring"
 )
 
 type Lease struct {

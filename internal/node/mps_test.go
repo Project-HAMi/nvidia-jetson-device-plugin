@@ -381,3 +381,261 @@ func TestMPSLaunchFailureBeforeForkCanReleaseLease(t *testing.T) {
 		t.Fatalf("failed exec retained an unstarted lease: %v, %+v", err, manager.leases)
 	}
 }
+
+func TestClassifyMPSLimitReadback(t *testing.T) {
+	tests := []struct {
+		readback string
+		limitMiB int
+		want     limitReadbackKind
+	}{
+		{"512M", 512, limitExact},
+		{"1023M", 1023, limitExact},
+		{"1024M", 1024, limitExact},
+		{"1G", 1024, limitCoarse},
+		{"1G", 1536, limitCoarse},
+		{"1G", 2047, limitCoarse},
+		{"2G", 2048, limitCoarse},
+		{"2G", 3071, limitCoarse},
+		{"3G", 3072, limitCoarse},
+		{"1T", 1024 * 1024, limitCoarse},
+		{"1G", 512, limitInvalid},
+		{"1G", 1023, limitInvalid},
+		{"2G", 1024, limitInvalid},
+		{"1G", 2048, limitInvalid},
+		{"1023M", 1024, limitInvalid},
+		{"unlimited", 1024, limitInvalid},
+		{"0M", 0, limitInvalid},
+		{"1G", -1024, limitInvalid},
+	}
+	for _, tc := range tests {
+		if got := classifyMPSLimitReadback(tc.readback, tc.limitMiB); got != tc.want {
+			t.Errorf("classifyMPSLimitReadback(%q, %d) = %v, want %v", tc.readback, tc.limitMiB, got, tc.want)
+		}
+	}
+}
+
+func TestParseServerLogLimit(t *testing.T) {
+	logText := `
+[2026-12-22 08:47:11.190 Other  8340] Startup
+[2026-12-22 08:47:11.190 Server  8306] Device pinned memory limit for device 0 set to 0x3ff00000 bytes
+[2026-12-22 08:47:12.035 Server  8374] Device pinned memory limit for device 0 set to 0x40000000 bytes
+[2026-12-22 08:47:12.040 Server  8374] Device pinned memory limit for device 0 set to 0x60000000 bytes
+[2026-12-22 08:47:12.045 Server 123456] Device pinned memory limit for device 0 set to 0x80000000 bytes
+`
+	if got, ok, err := parseServerLogLimit(strings.NewReader(logText), 8306); err != nil || !ok || got != 0x3ff00000 {
+		t.Fatalf("pid 8306: got (0x%x, %t, %v), want (0x3ff00000, true, nil)", got, ok, err)
+	}
+	if got, ok, err := parseServerLogLimit(strings.NewReader(logText), 8374); err != nil || !ok || got != 0x60000000 {
+		t.Fatalf("pid 8374: got (0x%x, %t, %v), want (0x60000000, true, nil)", got, ok, err)
+	}
+	if got, ok, err := parseServerLogLimit(strings.NewReader(logText), 123456); err != nil || !ok || got != 0x80000000 {
+		t.Fatalf("pid 123456: got (0x%x, %t, %v), want (0x80000000, true, nil)", got, ok, err)
+	}
+	if _, ok, err := parseServerLogLimit(strings.NewReader(logText), 9999); err != nil || ok {
+		t.Fatalf("absent PID: got (%t, %v), want (false, nil)", ok, err)
+	}
+
+	// Overlong (>64 KiB) line must not prematurely stop scanning and return an old limit.
+	overlong := "[2026-12-22 08:47:12.035 Server  8374] Device pinned memory limit for device 0 set to 0x60000000 bytes\n" +
+		strings.Repeat("x", 70000) + "\n" +
+		"[2026-12-22 08:47:12.050 Server  8374] Device pinned memory limit for device 0 set to 0x40000000 bytes\n"
+	if got, ok, err := parseServerLogLimit(strings.NewReader(overlong), 8374); err != nil || !ok || got != 0x40000000 {
+		t.Fatalf("after 70KB line: got (0x%x, %t, %v), want (0x40000000, true, nil)", got, ok, err)
+	}
+
+	// Line exceeding maxServerLogLineBytes must return an error, never the earlier limit.
+	tooHuge := "[2026-12-22 08:47:12.035 Server  8374] Device pinned memory limit for device 0 set to 0x60000000 bytes\n" +
+		strings.Repeat("y", maxServerLogLineBytes+16) + "\n"
+	if _, ok, err := parseServerLogLimit(strings.NewReader(tooHuge), 8374); err == nil || ok {
+		t.Fatalf("exceeding max line cap must fail: ok=%t err=%v", ok, err)
+	}
+
+	// Truncated trailing entry for the same PID must invalidate the previous limit.
+	truncated := "[2026-12-22 08:47:12.035 Server  8374] Device pinned memory limit for device 0 set to 0x60000000 bytes\n" +
+		"[2026-12-22 08:47:12.050 Server  8374] Device pinned memory limit for device 0 set to 0x4000"
+	if _, ok, err := parseServerLogLimit(strings.NewReader(truncated), 8374); err == nil || ok {
+		t.Fatalf("truncated trailing entry must fail: ok=%t err=%v", ok, err)
+	}
+
+	// Hex overflow in trailing entry must invalidate the previous limit.
+	overflow := "[2026-12-22 08:47:12.035 Server  8374] Device pinned memory limit for device 0 set to 0x60000000 bytes\n" +
+		"[2026-12-22 08:47:12.050 Server  8374] Device pinned memory limit for device 0 set to 0x10000000000000000 bytes\n"
+	if _, ok, err := parseServerLogLimit(strings.NewReader(overflow), 8374); err == nil || ok {
+		t.Fatalf("overflow trailing entry must fail: ok=%t err=%v", ok, err)
+	}
+
+	// Different PID's malformed/valid line must not affect target PID.
+	otherPID := "[2026-12-22 08:47:12.035 Server  8374] Device pinned memory limit for device 0 set to 0x60000000 bytes\n" +
+		"[2026-12-22 08:47:12.050 Server  9999] Device pinned memory limit for device 0 set to 0x4000\n"
+	if got, ok, err := parseServerLogLimit(strings.NewReader(otherPID), 8374); err != nil || !ok || got != 0x60000000 {
+		t.Fatalf("other PID entry affected target: got (0x%x, %t, %v)", got, ok, err)
+	}
+}
+
+func TestControlReadServerLimit(t *testing.T) {
+	dir := t.TempDir()
+	fakeControl := filepath.Join(dir, "fake-mps-control")
+	script := "#!/bin/sh\ncat \"$CUDA_MPS_PIPE_DIRECTORY/reply\"\n"
+	if err := os.WriteFile(fakeControl, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := Control{Binary: fakeControl, UID: os.Geteuid(), GID: os.Getegid()}
+
+	cases := []struct {
+		name      string
+		limitMiB  int
+		readback  string
+		serverLog string
+		wantErr   bool
+	}{
+		{
+			name:     "sub-gib exact readback without log",
+			limitMiB: 512,
+			readback: "512M\n",
+		},
+		{
+			name:      "1024M coarse 1G confirmed by server.log",
+			limitMiB:  1024,
+			readback:  "1G\n",
+			serverLog: "[2026-12-22 08:47:11.190 Server  4242] Device pinned memory limit for device 0 set to 0x40000000 bytes\n",
+		},
+		{
+			name:      "1536M coarse 1G confirmed by server.log",
+			limitMiB:  1536,
+			readback:  "1G\n",
+			serverLog: "[2026-12-22 08:47:12.035 Server  4242] Device pinned memory limit for device 0 set to 0x60000000 bytes\n",
+		},
+		{
+			name:      "2048M coarse 2G confirmed by server.log",
+			limitMiB:  2048,
+			readback:  "2G\n",
+			serverLog: "[2026-12-22 08:47:13.723 Server  4242] Device pinned memory limit for device 0 set to 0x80000000 bytes\n",
+		},
+		{
+			name:      "1536M coarse 1G rejected when server.log has 1024M",
+			limitMiB:  1536,
+			readback:  "1G\n",
+			serverLog: "[2026-12-22 08:47:11.190 Server  4242] Device pinned memory limit for device 0 set to 0x40000000 bytes\n",
+			wantErr:   true,
+		},
+		{
+			name:     "1536M coarse 1G rejected when trailing entry is truncated",
+			limitMiB: 1536,
+			readback: "1G\n",
+			serverLog: "[2026-12-22 08:47:12.035 Server  4242] Device pinned memory limit for device 0 set to 0x60000000 bytes\n" +
+				"[2026-12-22 08:47:12.040 Server  4242] Device pinned memory limit for device 0 set to 0x4000",
+			wantErr: true,
+		},
+		{
+			name:     "1536M coarse 1G rejected after 70KB line when newer entry is 1024M",
+			limitMiB: 1536,
+			readback: "1G\n",
+			serverLog: "[2026-12-22 08:47:12.035 Server  4242] Device pinned memory limit for device 0 set to 0x60000000 bytes\n" +
+				strings.Repeat("a", 70000) + "\n" +
+				"[2026-12-22 08:47:12.050 Server  4242] Device pinned memory limit for device 0 set to 0x40000000 bytes\n",
+			wantErr: true,
+		},
+		{
+			name:     "1024M coarse 1G rejected when server.log missing",
+			limitMiB: 1024,
+			readback: "1G\n",
+			wantErr:  true,
+		},
+		{
+			name:      "1024M rejected when readback is 2G even with matching server.log",
+			limitMiB:  1024,
+			readback:  "2G\n",
+			serverLog: "[2026-12-22 08:47:11.190 Server  4242] Device pinned memory limit for device 0 set to 0x40000000 bytes\n",
+			wantErr:   true,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pipeDir := filepath.Join(dir, fmt.Sprintf("pipe-%d", i))
+			logDir := filepath.Join(dir, fmt.Sprintf("log-%d", i))
+			if err := os.MkdirAll(pipeDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(logDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pipeDir, "reply"), []byte(tc.readback), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.serverLog != "" {
+				if err := os.WriteFile(filepath.Join(logDir, "server.log"), []byte(tc.serverLog), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lease := Lease{LimitMiB: tc.limitMiB, Pipe: pipeDir, Log: logDir, ServerPID: 4242}
+			err := ctrl.readServerLimit(context.Background(), lease)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("readServerLimit() err = %v, wantErr = %t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestControlStartCoarseReadbackRetriesUntilLogCompletes(t *testing.T) {
+	dir := t.TempDir()
+	procDir := filepath.Join(dir, "proc")
+	pipeDir := filepath.Join(dir, "pipe")
+	logDir := filepath.Join(dir, "log")
+	for _, p := range []string{procDir, pipeDir, logDir} {
+		if err := os.MkdirAll(p, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scriptPath := filepath.Join(dir, "mps-control")
+	// Simulates a daemon + server 202 where server.log is initially truncated and
+	// finishes flushing on the second get_device_pinned_mem_limit poll.
+	script := `#!/bin/sh
+set -eu
+proc="$MPS_TEST_PROC"
+case "${1:-}" in
+-d)
+    mkdir -p "$proc/101"
+    ln -sf "$0" "$proc/101/exe"
+    printf '101 (mps) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 500\n' > "$proc/101/stat"
+    printf '101\n' > "$CUDA_MPS_PIPE_DIRECTORY/nvidia-cuda-mps-control.pid"
+    exit 0
+    ;;
+esac
+read -r cmd
+case "$cmd" in
+set_default_device_pinned_mem_limit*)
+    exit 0
+    ;;
+start_server*)
+    mkdir -p "$proc/202"
+    printf '202 (srv) S 101 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 600\n' > "$proc/202/stat"
+    printf '[2026-12-22 08:47:12.035 Server  202] Device pinned memory limit for device 0 set to 0x6000' > "$CUDA_MPS_LOG_DIRECTORY/server.log"
+    exit 0
+    ;;
+get_server_list)
+    printf '202\n'
+    ;;
+get_device_pinned_mem_limit*)
+    if [ -f "$CUDA_MPS_PIPE_DIRECTORY/polled" ]; then
+        printf '[2026-12-22 08:47:12.035 Server  202] Device pinned memory limit for device 0 set to 0x60000000 bytes\n' > "$CUDA_MPS_LOG_DIRECTORY/server.log"
+    else
+        touch "$CUDA_MPS_PIPE_DIRECTORY/polled"
+    fi
+    printf '1G\n'
+    ;;
+esac
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MPS_TEST_PROC", procDir)
+	ctrl := Control{Binary: scriptPath, UID: os.Geteuid(), GID: os.Getegid(), procDir: procDir}
+	lease := Lease{Generation: "0123456789abcdef01234567", LimitMiB: 1536, Pipe: pipeDir, Log: logDir}
+	if err := ctrl.Start(context.Background(), &lease); err != nil {
+		t.Fatalf("Start() failed after server.log completed: %v", err)
+	}
+	if lease.ServerPID != 202 || lease.ServerBirth != 600 {
+		t.Fatalf("unexpected server identity: pid=%d birth=%d", lease.ServerPID, lease.ServerBirth)
+	}
+}
